@@ -83,6 +83,8 @@
   const pendingDeletes = new Set()
 
   const state = {
+    /** The UI layer mounted its shadow root, so `isOwnNode` can tell our nodes apart. */
+    uiMounted: false,
     active: false,
     activeSource: '',
     hidden: false,
@@ -1582,6 +1584,9 @@
   }
 
   function onKeyUp(event) {
+    // The key's own release belongs to the same UI as its press: a page
+    // listening for `keyup` on Space would fire while the user is still typing.
+    if (event && claimTypingKey(event)) return
     if (!state.active || !event) return
     // Disarming never needs to know where the key was released: the composer's
     // own textarea is inside our shadow root, and a Shift typed there must not
@@ -1592,6 +1597,7 @@
 
   function onKeyDown(event) {
     if (!event || event.repeat) return
+    if (claimTypingKey(event)) return
     if (isShortcutEvent(event)) {
       event.preventDefault()
       event.stopPropagation()
@@ -1635,6 +1641,36 @@
 
   function isOwnNode(node) {
     return ns.text.isOurs(node)
+  }
+
+  /**
+   * Keys the annotation layer keeps for itself while the user is typing in its
+   * own UI: Esc closes the composer, Enter sends, Tab walks the card's focus
+   * cycle. Everything else a page binds — arrows, Space, Home/End, plain
+   * letters — is ordinary text editing and the page must not get a say in it.
+   */
+  const TYPING_KEYS = new Set(['Escape', 'Enter', 'Tab'])
+
+  /**
+   * A key pressed inside our annotation UI belongs to that UI alone. This runs
+   * in the window capture phase, so it sees the key first; a page that binds
+   * arrows or Space (carousels, galleries, video players) would otherwise
+   * cancel the textarea's default action while the event is still on its way to
+   * the target, and neither would the caret move nor a space type. Stopping the
+   * event here keeps it from the page entirely: a page can also listen in the
+   * document capture phase, which runs before the target, so both propagation
+   * and the default action are cancelled. Esc/Enter/Tab fall through untouched
+   * to the handlers that already own them.
+   */
+  function claimTypingKey(event) {
+    // Call this at the top of the key handlers: `state` is a plain object and
+    // the code may be evaluated before the other content scripts exist.
+    if (!state.uiMounted) return false
+    if (!isOwnNode(event.target)) return false
+    if (TYPING_KEYS.has(event.key)) return false
+    event.preventDefault()
+    event.stopPropagation()
+    return true
   }
 
   function onMutations(mutations) {
@@ -1967,6 +2003,9 @@
       onBadgeLines: badgeLines,
     })
     ui.mount()
+    // The shadow root exists only now: before this every event target is a
+    // page node, and `claimTypingKey` would have nothing to claim.
+    state.uiMounted = true
     ui.setHidden(state.hidden)
     global.addEventListener('message', onPageMessage, false)
     global.addEventListener('keydown', onKeyDown, true)
