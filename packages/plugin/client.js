@@ -104,9 +104,11 @@ window.__ModuleLoader__.load({
 }
 .dsh-anno-card-url {
   color: var(--dsw-alias-label-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  /* The whole URL, wrapped rather than ellipsised: a truncated address is what
+     makes two different pages read as the same one. */
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 .dsh-anno-card-mark {
   margin: 0;
@@ -390,13 +392,24 @@ window.__ModuleLoader__.load({
       })
     }
 
-    /** @param {string} url */
-    function pageLabel(url) {
+    /**
+     * The page an annotation came from, as the card names it: host + path for
+     * the compact label, and the full URL — scheme, port, query string, hash —
+     * for anything that has to be unambiguous or copyable. The query and the
+     * hash are what tell two pages of the same SPA (or two paginated views)
+     * apart, so dropping them would make two different pages look the same.
+     * @param {string} url
+     */
+    function pageParts(url) {
+      const absolute = String(url ?? '')
       try {
-        const parsed = new URL(url)
-        return `${parsed.host}${parsed.pathname}`
+        const parsed = new URL(absolute)
+        // Opaque schemes (`about:blank`, `mailto:`) have no host; their own
+        // string is the most useful thing to show.
+        if (parsed.host === '') return { label: absolute, full: absolute }
+        return { label: `${parsed.host}${parsed.pathname}`, full: parsed.href }
       } catch {
-        return url
+        return { label: absolute, full: absolute }
       }
     }
 
@@ -439,6 +452,7 @@ window.__ModuleLoader__.load({
 
       const item = entry.item
       const mark = markOf(item)
+      const page = pageParts(item.url)
       const bytes = readableBytes(item.image?.bytes ?? 0)
       return h(
         'div',
@@ -454,8 +468,13 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { class: 'dsh-anno-card-page' },
-          h('div', { class: 'dsh-anno-card-title' }, item.title === '' ? pageLabel(item.url) : item.title),
-          h('div', { class: 'dsh-anno-card-url' }, pageLabel(item.url)),
+          h('div', { class: 'dsh-anno-card-title' }, item.title === '' ? page.label : item.title),
+          // The full URL, not a truncated one: the query string and the hash
+          // are what tell two pages of the same site apart, and a card that
+          // hides them points the reader at the wrong page. It is a `title`
+          // and copyable text rather than a link, because a hover card should
+          // not be able to navigate the GUI elsewhere on a stray click.
+          h('div', { class: 'dsh-anno-card-url', title: page.full }, page.full),
         ),
         h('p', { class: 'dsh-anno-card-mark', 'data-kind': mark.kind }, mark.text),
         item.comment === '' ? null : h('div', { class: 'dsh-anno-card-comment' }, item.comment),
