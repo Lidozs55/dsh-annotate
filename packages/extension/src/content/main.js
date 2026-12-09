@@ -144,8 +144,20 @@
 
   // ── messaging ──────────────────────────────────────────────────────────────
 
+  /**
+   * Optional host-injected transport (`globalThis.__DSH_ANNO_BRIDGE__`) used
+   * when the content scripts are injected into an embedded `<webview>` without
+   * a WebExtension runtime.
+   */
+  function hostBridge() {
+    const bridge = global.__DSH_ANNO_BRIDGE__
+    return bridge && typeof bridge === 'object' ? bridge : null
+  }
+
   function runtimeAvailable() {
-    return !!(api && api.runtime && typeof api.runtime.sendMessage === 'function')
+    if (api && api.runtime && typeof api.runtime.sendMessage === 'function') return true
+    const bridge = hostBridge()
+    return !!(bridge && typeof bridge.send === 'function')
   }
 
   /**
@@ -154,15 +166,25 @@
    * into the page.
    */
   function send(type, fields) {
-    if (!runtimeAvailable()) return Promise.resolve(undefined)
     const message = Object.assign({ type }, fields || {})
-    try {
-      const result = api.runtime.sendMessage(message)
-      if (result && typeof result.then === 'function') return result.catch(() => undefined)
-      return Promise.resolve(result)
-    } catch {
-      return Promise.resolve(undefined)
+    if (api && api.runtime && typeof api.runtime.sendMessage === 'function') {
+      try {
+        const result = api.runtime.sendMessage(message)
+        if (result && typeof result.then === 'function') return result.catch(() => undefined)
+        return Promise.resolve(result)
+      } catch {
+        return Promise.resolve(undefined)
+      }
     }
+    const bridge = hostBridge()
+    if (bridge && typeof bridge.send === 'function') {
+      try {
+        return Promise.resolve(bridge.send(message)).catch(() => undefined)
+      } catch {
+        return Promise.resolve(undefined)
+      }
+    }
+    return Promise.resolve(undefined)
   }
 
   function normalizeReply(reply) {
@@ -1719,7 +1741,17 @@
 
   function persistPrefs() {
     state.prefs = Object.assign({}, state.prefs, { hidden: state.hidden })
-    if (!storageAvailable()) return
+    const bridge = hostBridge()
+    if (!storageAvailable()) {
+      if (bridge && typeof bridge.setPrefs === 'function') {
+        try {
+          void Promise.resolve(bridge.setPrefs(state.prefs)).catch(() => undefined)
+        } catch {
+          // In-memory prefs still work.
+        }
+      }
+      return
+    }
     try {
       const result = api.storage.local.set({ [MSG.prefs]: state.prefs })
       if (result && typeof result.catch === 'function') result.catch(() => undefined)
@@ -1752,7 +1784,19 @@
   }
 
   function loadPrefs() {
-    if (!storageAvailable()) return Promise.resolve()
+    const bridge = hostBridge()
+    if (!storageAvailable()) {
+      if (!bridge || typeof bridge.getPrefs !== 'function') return Promise.resolve()
+      return Promise.resolve()
+        .then(() => bridge.getPrefs())
+        .then((prefs) => {
+          if (!prefs || typeof prefs !== 'object') return
+          state.prefs = prefs
+          applyPrefs(prefs)
+          if (prefs.hidden === true) applyHidden(true, false)
+        })
+        .catch(() => undefined)
+    }
     return Promise.resolve()
       .then(() => api.storage.local.get(MSG.prefs))
       .then((stored) => {
@@ -2020,12 +2064,22 @@
     global.addEventListener('contextmenu', onContextMenu, true)
     global.addEventListener('scroll', onViewportChange, true)
     global.addEventListener('resize', onViewportChange, true)
+    ns.receive = onRuntimeMessage
     if (api && api.runtime && api.runtime.onMessage) {
       try {
         if (platform !== undefined && typeof platform.onMessage === 'function') platform.onMessage(onRuntimeMessage)
         else api.runtime.onMessage.addListener(onRuntimeMessage)
       } catch {
         // Another content script instance already registered.
+      }
+    } else {
+      const bridge = hostBridge()
+      if (bridge && typeof bridge.onMessage === 'function') {
+        try {
+          bridge.onMessage(onRuntimeMessage)
+        } catch {
+          // Ignore host listener registration errors.
+        }
       }
     }
     if (api && api.storage && api.storage.onChanged) {
