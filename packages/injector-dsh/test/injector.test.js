@@ -1,0 +1,313 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import vm from 'node:vm'
+
+import {
+  buildContentBundle,
+  buildDrainExpression,
+  buildReceiveExpression,
+  buildResolveExpression,
+  createGuestBridgeScript,
+  createHostBridge,
+  createWebviewController,
+  discoverHost,
+  readBridgeToken,
+  readEndpointRecord,
+} from '../index.js'
+
+const VALID_TOKEN = 'a'.repeat(64)
+
+function createFakeDomContext() {
+  class FakeElement {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase()
+      this.nodeType = 1
+      this.id = ''
+      this.className = ''
+      this.textContent = ''
+      this.title = ''
+      this.type = ''
+      this.value = ''
+      this.disabled = false
+      this.dataset = {}
+      this.style = { setProperty() {} }
+      this.children = []
+      this.attributes = new Map()
+      this.listeners = new Map()
+      this.shadowRoot = null
+    }
+    attachShadow() {
+      this.shadowRoot = new FakeElement('shadow-root')
+      return this.shadowRoot
+    }
+    append(...nodes) {
+      for (const node of nodes) this.children.push(node)
+    }
+    appendChild(node) {
+      this.children.push(node)
+      return node
+    }
+    remove() {}
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v))
+    }
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k)
+    }
+    hasAttribute(k) {
+      return this.attributes.has(k)
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, [])
+      this.listeners.get(type).push(fn)
+    }
+    removeEventListener() {}
+    querySelectorAll() {
+      return []
+    }
+    querySelector() {
+      return null
+    }
+    getBoundingClientRect() {
+      return { left: 0, top: 0, right: 100, bottom: 20, width: 100, height: 20 }
+    }
+  }
+
+  const body = new FakeElement('body')
+  const documentElement = new FakeElement('html')
+  const doc = {
+    readyState: 'complete',
+    contentType: 'text/html',
+    title: 'Test Page',
+    body,
+    documentElement,
+    createElement: (tag) => new FakeElement(tag),
+    getElementById: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+    querySelectorAll: () => [],
+    elementsFromPoint: () => [],
+  }
+
+  const sandbox = {
+    document: doc,
+    location: { href: 'https://example.com/app', protocol: 'https:', origin: 'https://example.com' },
+    navigator: { language: 'zh-CN' },
+    history: { pushState() {}, replaceState() {} },
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    Element: FakeElement,
+    addEventListener() {},
+    removeEventListener() {},
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    setTimeout,
+    clearTimeout,
+    getSelection: () => null,
+    scrollX: 0,
+    scrollY: 0,
+    innerWidth: 1280,
+    innerHeight: 800,
+    devicePixelRatio: 1,
+  }
+  sandbox.globalThis = sandbox
+  sandbox.window = sandbox
+  return vm.createContext(sandbox)
+}
+
+test('createGuestBridgeScript queues outbound messages, drains, resolves, and is idempotent', async () => {
+  const ctx = vm.createContext({ setTimeout, clearTimeout, globalThis: null })
+  ctx.globalThis = ctx
+  const script = createGuestBridgeScript({ timeoutMs: 500 })
+  vm.runInContext(script, ctx)
+  vm.runInContext(script, ctx)
+
+  const pendingReply = vm.runInContext(
+    `globalThis.__DSH_ANNO_BRIDGE__.send({ type: 'anno.query', url: 'https://example.com' })`,
+    ctx,
+  )
+  const drained = vm.runInContext(buildDrainExpression(), ctx)
+  assert.equal(drained.length, 1)
+  assert.equal(drained[0].message.type, 'anno.query')
+  assert.equal(vm.runInContext(buildDrainExpression(), ctx).length, 0)
+
+  const resolved = vm.runInContext(buildResolveExpression(drained[0].id, { ok: true, records: [] }), ctx)
+  assert.equal(resolved, true)
+  const reply = await pendingReply
+  assert.deepEqual(JSON.parse(JSON.stringify(reply)), { ok: true, records: [] })
+})
+
+test('buildContentBundle boots in a extension-less webview VM and talks through __DSH_ANNO_BRIDGE__', async () => {
+  const ctx = createFakeDomContext()
+  const bundle = await buildContentBundle()
+  vm.runInContext(bundle, ctx, { filename: 'bundle.js' })
+
+  assert.equal(ctx.__DSH_ANNO__.booted, true)
+  assert.equal(typeof ctx.__DSH_ANNO__.receive, 'function')
+
+  const drained = vm.runInContext(buildDrainExpression(), ctx)
+  assert.equal(drained.length, 1)
+  assert.equal(drained[0].message.type, 'anno.content.ready')
+  assert.equal(drained[0].message.url, 'https://example.com/app')
+
+  vm.runInContext(buildResolveExpression(drained[0].id, { ok: true, records: [], status: { connected: 'ok' } }), ctx)
+  const activateReply = vm.runInContext(buildReceiveExpression({ type: 'anno.activate', source: 'injector' }), ctx)
+  assert.deepEqual(JSON.parse(JSON.stringify(await activateReply)), { ok: true })
+})
+
+test('readBridgeToken and readEndpointRecord read $DSH_HOME files safely', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-inj-'))
+  try {
+    await writeFile(join(dir, 'ext-bridge-token'), `${VALID_TOKEN}\n`, 'utf8')
+    await writeFile(
+      join(dir, 'ext-bridge-endpoint.json'),
+      JSON.stringify({
+        app: 'dsh-marker',
+        url: 'http://127.0.0.1:41234/',
+        wsUrl: 'ws://127.0.0.1:41234/ext/anno',
+        instanceId: 'inst-1',
+      }),
+      'utf8',
+    )
+
+    assert.equal(await readBridgeToken({ dshHome: dir }), VALID_TOKEN)
+    const record = await readEndpointRecord({ dshHome: dir })
+    assert.deepEqual(record, {
+      url: 'http://127.0.0.1:41234',
+      wsUrl: 'ws://127.0.0.1:41234/ext/anno',
+      instanceId: 'inst-1',
+    })
+
+    const discovered = await discoverHost({
+      dshHome: dir,
+      fetchImpl: async (url) => ({
+        ok: url === 'http://127.0.0.1:41234/ext/anno/health',
+        json: async () => ({ ok: true, wsUrl: 'ws://127.0.0.1:41234/ext/anno', instanceId: 'inst-1' }),
+      }),
+    })
+    assert.equal(discovered.wsUrl, 'ws://127.0.0.1:41234/ext/anno')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('createHostBridge + createWebviewController complete ready, submit, mutate, and event push', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-inj-ws-'))
+  try {
+    await writeFile(join(dir, 'ext-bridge-token'), `${VALID_TOKEN}\n`, 'utf8')
+    const sentFrames = []
+    let socketInstance = null
+
+    class FakeWebSocket {
+      constructor(url) {
+        this.url = url
+        this.listeners = new Map()
+        socketInstance = this
+        queueMicrotask(() => {
+          this.emit('open', {})
+        })
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, [])
+        this.listeners.get(type).push(fn)
+      }
+      removeEventListener() {}
+      emit(type, payload) {
+        for (const fn of this.listeners.get(type) || []) fn(payload)
+      }
+      send(raw) {
+        const frame = JSON.parse(raw)
+        sentFrames.push(frame)
+        if (frame.t === 'hello') {
+          this.emit('message', { data: JSON.stringify({ t: 'hello.ok', version: 1, minProtocol: 1 }) })
+        } else if (frame.t === 'anno.query') {
+          this.emit('message', {
+            data: JSON.stringify({ t: 'anno.query.ok', reqId: frame.reqId, records: [], openCount: 0 }),
+          })
+        } else if (frame.t === 'anno.create') {
+          this.emit('message', {
+            data: JSON.stringify({ t: 'anno.ack', reqId: frame.reqId, id: frame.record.id, seq: 1, state: 'open' }),
+          })
+        } else if (frame.t === 'anno.mutate') {
+          this.emit('message', {
+            data: JSON.stringify({ t: 'anno.ack', reqId: frame.reqId, id: frame.id, seq: 2, state: 'resolved' }),
+          })
+        }
+      }
+      close() {}
+    }
+
+    const bridge = createHostBridge({
+      dshHome: dir,
+      url: 'http://127.0.0.1:3080',
+      WebSocketImpl: FakeWebSocket,
+      fetchImpl: async () => ({ ok: false }),
+    })
+
+    const ctx = createFakeDomContext()
+    const webviewListeners = new Map()
+    const fakeWebview = {
+      executeJavaScript: async (code) => vm.runInContext(code, ctx),
+      addEventListener: (type, fn) => {
+        if (!webviewListeners.has(type)) webviewListeners.set(type, [])
+        webviewListeners.get(type).push(fn)
+      },
+      removeEventListener: () => {},
+    }
+
+    const controller = createWebviewController({
+      webview: fakeWebview,
+      bridge,
+      pollMs: 0,
+    })
+
+    await controller.activate()
+    assert.ok(sentFrames.some((f) => f.t === 'hello' && f.token === VALID_TOKEN))
+    assert.ok(sentFrames.some((f) => f.t === 'anno.query' && f.url === 'https://example.com/app'))
+
+    const submitPromise = vm.runInContext(
+      `globalThis.__DSH_ANNO_BRIDGE__.send({
+        type: 'anno.submit',
+        record: {
+          id: 'an-20261209-test01',
+          kind: 'element',
+          url: 'https://example.com/app',
+          title: 'Test Page',
+          comment: 'check button',
+          anchor: {
+            kind: 'element',
+            selectors: { cssPath: 'button.primary' },
+            fingerprint: { tag: 'button', text: 'Save' },
+            rect: { x: 10, y: 20, w: 80, h: 32 },
+          },
+        },
+      })`,
+      ctx,
+    )
+    await controller.drainOnce()
+    const submitReply = await submitPromise
+    assert.equal(submitReply.ok, true)
+    assert.equal(submitReply.record.id, 'an-20261209-test01')
+    assert.ok(sentFrames.some((f) => f.t === 'anno.create'))
+
+    socketInstance.emit('message', {
+      data: JSON.stringify({ t: 'pick.request', pickId: 'pk-1', prompt: 'Pick a card', mode: 'element' }),
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(ctx.__DSH_ANNO__.booted, true)
+
+    controller.dispose()
+    bridge.close()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

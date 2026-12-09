@@ -38,6 +38,7 @@ export function buildArtifacts(source) {
     { path: join(root, 'packages', 'plugin', 'src', 'protocol.js'), text: `${BANNER}${source}` },
     { path: join(root, 'packages', 'extension', 'src', 'shared', 'protocol.js'), text: `${BANNER}${source}` },
     { path: join(root, 'packages', 'extension', 'src', 'shared', 'protocol.global.js'), text: classic },
+    { path: join(root, 'packages', 'injector-dsh', 'src', 'protocol.js'), text: `${BANNER}${source}` },
   ]
 }
 
