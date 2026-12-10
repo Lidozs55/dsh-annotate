@@ -7,12 +7,7 @@
  * events back into the guest.
  */
 
-import {
-  buildContentBundle,
-  buildDrainExpression,
-  buildReceiveExpression,
-  buildResolveExpression,
-} from './bundle.js'
+import { buildContentBundle, buildDrainExpression, buildReceiveExpression, buildResolveExpression } from './bundle.js'
 
 const DEFAULT_POLL_MS = 120
 

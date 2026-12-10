@@ -154,12 +154,6 @@
     return bridge && typeof bridge === 'object' ? bridge : null
   }
 
-  function runtimeAvailable() {
-    if (api && api.runtime && typeof api.runtime.sendMessage === 'function') return true
-    const bridge = hostBridge()
-    return !!(bridge && typeof bridge.send === 'function')
-  }
-
   /**
    * Send one flat message. A missing background (reload in flight, tab opened
    * before the extension reloaded) resolves to `undefined` instead of throwing

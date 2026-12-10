@@ -311,3 +311,98 @@ test('createHostBridge + createWebviewController complete ready, submit, mutate,
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('readEndpointRecord prefers origin field written by dsh-marker and falls back to url', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-injector-ep-'))
+  try {
+    await writeFile(
+      join(dir, 'ext-bridge-endpoint.json'),
+      JSON.stringify({
+        app: 'dsh-marker',
+        origin: 'http://127.0.0.1:10249/',
+        wsUrl: 'ws://127.0.0.1:10249/ext/anno',
+        instanceId: 'inst-origin',
+      }),
+      'utf8',
+    )
+    const fromOrigin = await readEndpointRecord({ dshHome: dir })
+    assert.deepEqual(fromOrigin, {
+      url: 'http://127.0.0.1:10249',
+      wsUrl: 'ws://127.0.0.1:10249/ext/anno',
+      instanceId: 'inst-origin',
+    })
+
+    await writeFile(
+      join(dir, 'ext-bridge-endpoint.json'),
+      JSON.stringify({
+        app: 'dsh-marker',
+        url: 'http://127.0.0.1:3080/',
+        instanceId: 'inst-url',
+      }),
+      'utf8',
+    )
+    const fromUrl = await readEndpointRecord({ dshHome: dir })
+    assert.deepEqual(fromUrl, {
+      url: 'http://127.0.0.1:3080',
+      wsUrl: 'ws://127.0.0.1:3080/ext/anno',
+      instanceId: 'inst-url',
+    })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('createHostBridge rejects pending requests immediately on uncorrelated error frames', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-injector-err-'))
+  try {
+    await writeFile(join(dir, 'ext-bridge-token'), VALID_TOKEN, 'utf8')
+
+    class RejectingWebSocket {
+      constructor() {
+        this.listeners = new Map()
+        queueMicrotask(() => this.emit('open', {}))
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set())
+        this.listeners.get(type).add(fn)
+      }
+      removeEventListener(type, fn) {
+        this.listeners.get(type)?.delete(fn)
+      }
+      emit(type, ev) {
+        for (const fn of this.listeners.get(type) || []) fn(ev)
+      }
+      send(raw) {
+        const frame = JSON.parse(raw)
+        if (frame.t === 'hello') {
+          queueMicrotask(() => this.emit('message', { data: JSON.stringify({ t: 'hello.ok' }) }))
+        } else if (frame.t === 'anno.create') {
+          queueMicrotask(() =>
+            this.emit('message', {
+              data: JSON.stringify({ t: 'error', code: 'protocol', message: 'bad anchor' }),
+            }),
+          )
+        }
+      }
+      close() {}
+    }
+
+    const bridge = createHostBridge({
+      dshHome: dir,
+      url: 'http://127.0.0.1:3080',
+      requestTimeoutMs: 5_000,
+      WebSocketImpl: RejectingWebSocket,
+      fetchImpl: async () => ({ ok: false }),
+    })
+
+    const reply = await bridge.request({
+      type: 'anno.submit',
+      record: { id: 'an-20261211-bad1' },
+    })
+    assert.equal(reply.ok, false)
+    assert.equal(reply.error, 'bad anchor')
+    bridge.close()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

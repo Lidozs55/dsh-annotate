@@ -72,7 +72,8 @@ export async function readEndpointRecord(options = {}) {
     const data = JSON.parse(raw)
     if (!data || typeof data !== 'object') return null
     if (data.app !== DISCOVERY_APP) return null
-    const url = typeof data.url === 'string' ? data.url.replace(/\/+$/, '') : ''
+    const rawUrl = typeof data.origin === 'string' && data.origin ? data.origin : data.url
+    const url = typeof rawUrl === 'string' ? rawUrl.replace(/\/+$/, '') : ''
     if (!url) return null
     const wsUrl = typeof data.wsUrl === 'string' && data.wsUrl ? data.wsUrl : toWsUrl(url)
     const instanceId = typeof data.instanceId === 'string' && data.instanceId ? data.instanceId : null
@@ -328,9 +329,27 @@ export function createHostBridge(options = {}) {
             return
           }
 
-          if (frame.t === 'error' && !settled) {
-            settled = true
-            reject(new Error(frame.message || frame.code || 'Handshake rejected'))
+          if (frame.t === 'error') {
+            const message = frame.message || frame.code || 'Host error'
+            if (!settled) {
+              settled = true
+              reject(new Error(message))
+              return
+            }
+            if (frame.reqId && pending.has(frame.reqId)) {
+              const entry = pending.get(frame.reqId)
+              pending.delete(frame.reqId)
+              clearTimeout(entry.timer)
+              entry.reject(new Error(message))
+              return
+            }
+            // Uncorrelated protocol error (e.g. validation rejection on an in-flight frame):
+            // fail pending requests immediately instead of waiting for requestTimeoutMs.
+            if (pending.size > 0) {
+              rejectAllPending(message)
+            } else {
+              log.warn(`injector-dsh: host error: ${message}`)
+            }
             return
           }
 
@@ -338,11 +357,7 @@ export function createHostBridge(options = {}) {
             const entry = pending.get(frame.reqId)
             pending.delete(frame.reqId)
             clearTimeout(entry.timer)
-            if (frame.t === 'error') {
-              entry.reject(new Error(frame.message || frame.code || 'Host error'))
-            } else {
-              entry.resolve(frame)
-            }
+            entry.resolve(frame)
             return
           }
 
