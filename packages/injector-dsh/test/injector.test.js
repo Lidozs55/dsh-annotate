@@ -14,8 +14,10 @@ import {
   createHostBridge,
   createWebviewController,
   discoverHost,
+  inspectWebviewElement,
   readBridgeToken,
   readEndpointRecord,
+  toggleWebviewDevTools,
 } from '../index.js'
 
 const VALID_TOKEN = 'a'.repeat(64)
@@ -47,6 +49,10 @@ function createFakeDomContext() {
       for (const node of nodes) this.children.push(node)
     }
     appendChild(node) {
+      this.children.push(node)
+      return node
+    }
+    insertBefore(node) {
       this.children.push(node)
       return node
     }
@@ -405,4 +411,156 @@ test('createHostBridge rejects pending requests immediately on uncorrelated erro
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('embedded webview right-click shows dual entries, quick-sends element, and forwards inspect/F12', async () => {
+  const ctx = createFakeDomContext()
+  const windowListeners = new Map()
+  ctx.addEventListener = (type, fn) => {
+    if (!windowListeners.has(type)) windowListeners.set(type, [])
+    windowListeners.get(type).push(fn)
+  }
+  ctx.removeEventListener = () => {}
+
+  // Build a clickable target button inside the fake DOM
+  const button = ctx.document.createElement('button')
+  button.id = 'save-btn'
+  button.textContent = '保存设置'
+  button.ownerDocument = ctx.document
+  ctx.document.body.ownerDocument = ctx.document
+  button.parentElement = ctx.document.body
+  button.parentNode = ctx.document.body
+  button.attributes.set('id', 'save-btn')
+  button.getAttribute = (k) => (k === 'id' ? 'save-btn' : null)
+  button.closest = () => null
+  button.matches = () => false
+  ctx.document.body.appendChild(button)
+  ctx.document.elementsFromPoint = () => [button, ctx.document.body]
+  ctx.document.querySelectorAll = (sel) => (sel === '#save-btn' ? [button] : [])
+  ctx.getComputedStyle = () => ({ display: 'inline-block', visibility: 'visible', opacity: '1' })
+
+  const bundle = await buildContentBundle()
+  vm.runInContext(bundle, ctx, { filename: 'bundle.js' })
+
+  // Drain initial ready message
+  const readyItems = vm.runInContext(buildDrainExpression(), ctx)
+  assert.equal(readyItems.length, 1)
+  vm.runInContext(
+    buildResolveExpression(readyItems[0].id, { ok: true, records: [], status: { connection: 'connected' } }),
+    ctx,
+  )
+
+  // Trigger right-click on the button
+  let prevented = false
+  for (const fn of windowListeners.get('contextmenu') || []) {
+    fn({
+      target: button,
+      clientX: 40,
+      clientY: 20,
+      preventDefault() {
+        prevented = true
+      },
+      stopPropagation() {},
+    })
+  }
+  assert.equal(prevented, true)
+
+  // Inspect the mounted Shadow DOM context menu
+  const host = ctx.document.documentElement.children.find((el) => el.id === 'dsh-anno-root')
+  assert.ok(host?.shadowRoot)
+  const menu = host.shadowRoot.children.find((el) => el.className === 'ctx-menu')
+  assert.ok(menu)
+  assert.equal(menu.hasAttribute('f-hidden'), false)
+  const labels = menu.children.filter((el) => el.className === 'ctx-menu-item').map((el) => el.textContent)
+  assert.equal(labels[0], '进入标注模式')
+  assert.match(labels[1], /^发送元素 <button> 保存设置$/)
+  assert.equal(labels[2], '检查元素')
+
+  // Clicking "发送元素 ..." submits a standard element record directly
+  const sendBtn = menu.children.find((el) => el.dataset?.action === 'send-element')
+  assert.ok(sendBtn)
+  for (const fn of sendBtn.listeners.get('click') || []) {
+    fn({ preventDefault() {}, stopPropagation() {} })
+  }
+  const afterSend = vm.runInContext(buildDrainExpression(), ctx)
+  assert.equal(afterSend.length, 1)
+  assert.equal(afterSend[0].message.type, 'anno.submit')
+  assert.equal(afterSend[0].message.record.anchor.kind, 'element')
+  assert.equal(afterSend[0].message.record.comment, '')
+  vm.runInContext(
+    buildResolveExpression(afterSend[0].id, {
+      ok: true,
+      record: { ...afterSend[0].message.record, id: 'an-20261211-quick1' },
+    }),
+    ctx,
+  )
+
+  // Pressing F12 sends anno.devtools through the bridge
+  let f12Prevented = false
+  for (const fn of windowListeners.get('keydown') || []) {
+    fn({
+      key: 'F12',
+      repeat: false,
+      target: button,
+      preventDefault() {
+        f12Prevented = true
+      },
+      stopPropagation() {},
+    })
+  }
+  assert.equal(f12Prevented, true)
+  const afterF12 = vm.runInContext(buildDrainExpression(), ctx)
+  assert.equal(afterF12.length, 1)
+  assert.equal(afterF12[0].message.type, 'anno.devtools')
+  vm.runInContext(buildResolveExpression(afterF12[0].id, { ok: true, opened: true }), ctx)
+  await new Promise((r) => setTimeout(r, 20))
+})
+
+test('createWebviewController handles F12 DevTools toggle, inspectElement, and packaged degradation', async () => {
+  let opened = false
+  const calls = []
+  const fakeWebview = {
+    async executeJavaScript(code) {
+      if (code.includes('.drain()')) return calls.shift() || []
+      return true
+    },
+    isDevToolsOpened: () => opened,
+    openDevTools() {
+      opened = true
+    },
+    closeDevTools() {
+      opened = false
+    },
+    inspectElement(x, y) {
+      calls.push({ inspected: [x, y] })
+    },
+  }
+
+  assert.deepEqual(toggleWebviewDevTools(fakeWebview), { ok: true, opened: true })
+  assert.equal(opened, true)
+  assert.deepEqual(toggleWebviewDevTools(fakeWebview), { ok: true, opened: false })
+  assert.equal(opened, false)
+
+  assert.deepEqual(inspectWebviewElement(fakeWebview, 12.6, 34.2), { ok: true })
+  assert.deepEqual(calls.pop(), { inspected: [13, 34] })
+
+  // Packaged build where openDevTools throws or is missing degrades cleanly
+  const disabledWebview = {
+    openDevTools() {
+      throw new Error('DevTools disabled')
+    },
+    inspectElement() {
+      throw new Error('DevTools disabled')
+    },
+  }
+  assert.deepEqual(toggleWebviewDevTools(disabledWebview), { ok: false, error: 'devtools-unavailable' })
+  assert.deepEqual(inspectWebviewElement(disabledWebview, 10, 10), { ok: false, error: 'devtools-unavailable' })
+})
+
+test('HUD stylesheet aligns with DSH neutral charcoal theme instead of cold slate', async () => {
+  const bundle = await buildContentBundle()
+  assert.ok(bundle.includes('--chrome-solid: #18181b;'))
+  assert.ok(bundle.includes('--panel: #121214;'))
+  assert.equal(bundle.includes('--chrome-solid: #111827;'), false)
+  assert.equal(bundle.includes('--panel: #0b1220;'), false)
 })

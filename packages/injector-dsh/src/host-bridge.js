@@ -13,6 +13,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 import {
+  DIRS_PATH,
   DISCOVERY_APP,
   ENDPOINT_FILE,
   HEALTH_PATH,
@@ -362,7 +363,7 @@ export function createHostBridge(options = {}) {
           }
 
           if (frame.t === 'anno.event') {
-            emit({ type: 'anno.event', eventType: frame.type, record: frame.record, seq: frame.seq })
+            emit({ type: 'anno.event', event: frame.type, eventType: frame.type, record: frame.record, seq: frame.seq })
           } else if (frame.t === 'pick.request') {
             emit({
               type: 'anno.pick.request',
@@ -527,6 +528,12 @@ export function createHostBridge(options = {}) {
               title: message.title,
             }),
           })
+          return { ok: true, ...(data || {}) }
+        }
+        case 'anno.fs.dirs': {
+          const pathParam =
+            typeof message.path === 'string' && message.path !== '' ? `?path=${encodeURIComponent(message.path)}` : ''
+          const data = await authedFetch(`${DIRS_PATH}${pathParam}`, { method: 'GET' })
           return { ok: true, ...(data || {}) }
         }
         default:

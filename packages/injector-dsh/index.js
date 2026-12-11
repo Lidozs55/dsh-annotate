@@ -11,5 +11,5 @@ export {
   createGuestBridgeScript,
 } from './src/bundle.js'
 export { createHostBridge, discoverHost, readBridgeToken, readEndpointRecord } from './src/host-bridge.js'
-export { createWebviewController } from './src/webview-client.js'
+export { createWebviewController, inspectWebviewElement, toggleWebviewDevTools } from './src/webview-client.js'
 export * from './src/protocol.js'

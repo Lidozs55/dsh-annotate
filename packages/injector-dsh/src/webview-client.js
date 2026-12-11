@@ -12,6 +12,55 @@ import { buildContentBundle, buildDrainExpression, buildReceiveExpression, build
 const DEFAULT_POLL_MS = 120
 
 /**
+ * Toggle DevTools on an Electron `<webview>` element, degrading cleanly when
+ * DevTools are disabled (e.g. packaged builds with `devTools: false`).
+ * @param {any} webview
+ * @returns {{ ok: boolean, opened?: boolean, error?: string }}
+ */
+export function toggleWebviewDevTools(webview) {
+  if (!webview || typeof webview.openDevTools !== 'function') {
+    return { ok: false, error: 'devtools-unavailable' }
+  }
+  try {
+    if (typeof webview.isDevToolsOpened === 'function' && webview.isDevToolsOpened()) {
+      if (typeof webview.closeDevTools === 'function') {
+        webview.closeDevTools()
+        return { ok: true, opened: false }
+      }
+    }
+    webview.openDevTools()
+    return { ok: true, opened: true }
+  } catch {
+    return { ok: false, error: 'devtools-unavailable' }
+  }
+}
+
+/**
+ * Inspect an element at guest coordinates `(x, y)` inside an Electron `<webview>`,
+ * falling back to `openDevTools()` or graceful error when disabled.
+ * @param {any} webview
+ * @param {number} x
+ * @param {number} y
+ * @returns {{ ok: boolean, error?: string }}
+ */
+export function inspectWebviewElement(webview, x, y) {
+  if (!webview) return { ok: false, error: 'devtools-unavailable' }
+  try {
+    if (typeof webview.inspectElement === 'function') {
+      webview.inspectElement(Math.round(Number(x) || 0), Math.round(Number(y) || 0))
+      return { ok: true }
+    }
+    if (typeof webview.openDevTools === 'function') {
+      webview.openDevTools()
+      return { ok: true }
+    }
+    return { ok: false, error: 'devtools-unavailable' }
+  } catch {
+    return { ok: false, error: 'devtools-unavailable' }
+  }
+}
+
+/**
  * @param {{
  *   webview: {
  *     executeJavaScript: (code: string) => Promise<any>,
@@ -65,7 +114,14 @@ export function createWebviewController(options) {
       for (const item of items) {
         if (disposed) return
         if (!item || typeof item !== 'object') continue
-        const reply = await bridge.request(item.message)
+        let reply
+        if (item.message?.type === 'anno.devtools') {
+          reply = toggleWebviewDevTools(webview)
+        } else if (item.message?.type === 'anno.inspect') {
+          reply = inspectWebviewElement(webview, item.message.x, item.message.y)
+        } else {
+          reply = await bridge.request(item.message)
+        }
         if (disposed) return
         await webview.executeJavaScript(buildResolveExpression(item.id, reply))
       }
