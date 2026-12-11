@@ -109,4 +109,8 @@ export const EMBEDDED_WEBVIEW_MESSAGES = {
   clear: 'anno.clear',
   /** Notify the coordinator that the unified host HUD triggered a bulk clear. */
   clearRequest: 'anno.clear.request',
+  /** Notify the coordinator that this surface opened its composer so other surfaces close theirs. */
+  composerOpened: 'anno.composer.opened',
+  /** Ask another surface to close its open composer and locked outline. */
+  composerClose: 'anno.composer.close',
 }
