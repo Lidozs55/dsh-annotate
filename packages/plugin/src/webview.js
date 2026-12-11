@@ -75,7 +75,10 @@ export function createWebviewRpcHandler({ bridge, catalog, provisioner, dirBrows
         case 'anno.status': {
           return { ok: true, ...CONNECTED_STATUS }
         }
-        case 'anno.mode.changed': {
+        case 'anno.mode.changed':
+        case 'anno.hidden.changed':
+        case 'anno.counts.changed':
+        case 'anno.clear.request': {
           return { ok: true }
         }
         case 'anno.sessions': {

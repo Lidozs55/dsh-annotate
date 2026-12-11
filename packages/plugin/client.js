@@ -935,11 +935,42 @@ window.__ModuleLoader__.load({
     function mountWebviewBridge() {
       /** @type {Map<any, { inject: () => Promise<void>, receive: (msg: any) => Promise<void>, dispose: () => void }>} */
       const controllers = new Map()
+      /** @type {Map<any, { total: number, resolved: number }>} */
+      const guestCounts = new Map()
       let disposed = false
       let globalModeActive = false
+      let globalHidden = false
       let hostSurfaceActive = false
       /** @type {HTMLScriptElement | null} */
       let selfBundleScript = null
+
+      function pushGuestCountsToHost() {
+        let total = 0
+        let resolved = 0
+        for (const entry of guestCounts.values()) {
+          total += entry.total
+          resolved += entry.resolved
+        }
+        sendToHostSurface({ type: 'anno.surface', extraCounts: { total, resolved } })
+      }
+
+      /** @param {'host' | any} origin @param {boolean} hidden */
+      function syncHiddenAcrossSurfaces(origin, hidden) {
+        globalHidden = hidden === true
+        const message = { type: 'anno.hidden', hidden: globalHidden }
+        if (origin !== 'host') sendToHostSurface(message)
+        for (const [wv, controller] of [...controllers.entries()]) {
+          if (wv !== origin) void controller.receive(message)
+        }
+      }
+
+      /** @param {'all' | 'resolved'} kind */
+      function broadcastClearToGuests(kind) {
+        const message = { type: 'anno.clear', kind: kind === 'resolved' ? 'resolved' : 'all' }
+        for (const controller of [...controllers.values()]) {
+          void controller.receive(message)
+        }
+      }
 
       /** @param {any} message */
       function sendToHostSurface(message) {
@@ -984,6 +1015,14 @@ window.__ModuleLoader__.load({
           send(message) {
             if (message && message.type === 'anno.mode.changed') {
               syncModeAcrossSurfaces('host', message.active === true)
+              return Promise.resolve({ ok: true })
+            }
+            if (message && message.type === 'anno.hidden.changed') {
+              syncHiddenAcrossSurfaces('host', message.hidden === true)
+              return Promise.resolve({ ok: true })
+            }
+            if (message && message.type === 'anno.clear.request') {
+              broadcastClearToGuests(message.kind)
               return Promise.resolve({ ok: true })
             }
             return sendWebviewRpc(message)
@@ -1035,9 +1074,17 @@ window.__ModuleLoader__.load({
           if (Object.keys(tokens).length > 0) {
             sendToHostSurface({ type: 'anno.theme', tokens })
           }
+          if (globalHidden) {
+            sendToHostSurface({ type: 'anno.hidden', hidden: true })
+          }
           if (globalModeActive) {
             sendToHostSurface({ type: 'anno.activate', mode: 'enter', source: 'sync' })
           }
+          // Host now owns the single unified HUD bar; suppress duplicate guest HUDs.
+          for (const controller of [...controllers.values()]) {
+            void controller.receive({ type: 'anno.surface', suppressHud: true })
+          }
+          pushGuestCountsToHost()
           trace('host-self-injected')
         }
         script.onerror = () => {
@@ -1070,6 +1117,16 @@ window.__ModuleLoader__.load({
               if (item.message && item.message.type === 'anno.mode.changed') {
                 syncModeAcrossSurfaces(webview, item.message.active === true)
                 reply = { ok: true }
+              } else if (item.message && item.message.type === 'anno.hidden.changed') {
+                syncHiddenAcrossSurfaces(webview, item.message.hidden === true)
+                reply = { ok: true }
+              } else if (item.message && item.message.type === 'anno.counts.changed') {
+                guestCounts.set(webview, {
+                  total: Math.max(0, Number(item.message.total) || 0),
+                  resolved: Math.max(0, Number(item.message.resolved) || 0),
+                })
+                pushGuestCountsToHost()
+                reply = { ok: true }
               } else {
                 reply = await sendWebviewRpc(item.message)
               }
@@ -1095,6 +1152,16 @@ window.__ModuleLoader__.load({
             if (Object.keys(tokens).length > 0) {
               await webview.executeJavaScript(
                 `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.receive(${JSON.stringify({ type: 'anno.theme', tokens })})`,
+              )
+            }
+            if (hostSurfaceActive) {
+              await webview.executeJavaScript(
+                `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.receive(${JSON.stringify({ type: 'anno.surface', suppressHud: true })})`,
+              )
+            }
+            if (globalHidden) {
+              await webview.executeJavaScript(
+                `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.receive(${JSON.stringify({ type: 'anno.hidden', hidden: true })})`,
               )
             }
             if (globalModeActive) {
@@ -1132,6 +1199,7 @@ window.__ModuleLoader__.load({
           if (localDisposed) return
           localDisposed = true
           controllers.delete(webview)
+          if (guestCounts.delete(webview)) pushGuestCountsToHost()
           if (pollTimer) {
             clearInterval(pollTimer)
             pollTimer = 0
