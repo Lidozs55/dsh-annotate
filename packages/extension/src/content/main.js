@@ -54,6 +54,14 @@
     prefs: 'anno.prefs',
   }
 
+  /** Embedded <webview>-only messages (not part of the WebExtension contract). */
+  const EMBEDDED_MSG = {
+    devtools: 'anno.devtools',
+    inspect: 'anno.inspect',
+    inspectAt: 'anno.inspectAt',
+    quickSendElement: 'anno.quickSendElement',
+  }
+
   const api = global.browser || global.chrome || null
   /**
    * The engine seam (`src/shared/platform.js`, listed first in the
@@ -152,6 +160,11 @@
   function hostBridge() {
     const bridge = global.__DSH_ANNO_BRIDGE__
     return bridge && typeof bridge === 'object' ? bridge : null
+  }
+
+  /** True only when injected into an embedded <webview> without a WebExtension runtime. */
+  function isEmbeddedWebview() {
+    return !(api && api.runtime && typeof api.runtime.sendMessage === 'function') && hostBridge() !== null
   }
 
   /**
@@ -717,6 +730,7 @@
   function enterMode(source, options) {
     const config = options || {}
     if (state.restricted) return
+    if (ui && typeof ui.closeContextMenu === 'function') ui.closeContextMenu()
     if (state.hidden) {
       // An explicit activation always reveals the layers: activating while
       // hidden would otherwise look like nothing happened.
@@ -818,6 +832,67 @@
     }
     const pageRect = anchor.pageRect || { w: 0, h: 0 }
     return `${Math.round(pageRect.w)}×${Math.round(pageRect.h)}`
+  }
+
+  /** Short human-readable label for the embedded right-click "Send element {description}" entry. */
+  function describeElementTarget(anchor) {
+    if (!anchor || anchor.kind !== 'element') return ''
+    const fingerprint = anchor.fingerprint || {}
+    const tag = fingerprint.tag ? String(fingerprint.tag) : 'element'
+    const text = fingerprint.textExcerpt
+      ? P.truncate(String(fingerprint.textExcerpt), 32)
+      : fingerprint.accessibleName
+        ? P.truncate(String(fingerprint.accessibleName), 32)
+        : ''
+    if (text) return `<${tag}> ${text}`
+    if (fingerprint.id) return `<${tag}#${P.truncate(String(fingerprint.id), 24)}>`
+    if (anchor.selector) return P.truncate(String(anchor.selector), 36)
+    return `<${tag}>`
+  }
+
+  /** Reuse annotation mode's element identification and anchor extraction at viewport (x, y). */
+  function captureElementAt(x, y) {
+    const subject = ns.anchor.meaningfulAt(x, y)
+    if (!subject) return null
+    const captured = ns.anchor.element(subject)
+    if (!captured || !captured.anchor) return null
+    const errors = ns.anchor.validate(captured.anchor)
+    if (errors.length > 0) return null
+    return { captured, description: describeElementTarget(captured.anchor) }
+  }
+
+  /** Build a standard element annotation record at (x, y) and submit directly to the current session. */
+  function quickSendElementAt(x, y, preCaptured) {
+    const hit = preCaptured ? { captured: preCaptured } : captureElementAt(x, y)
+    if (!hit || !hit.captured || !hit.captured.anchor) {
+      if (ui) ui.toast(t('anchorFailed'), 'error')
+      return Promise.resolve({ ok: false, error: t('anchorFailed') })
+    }
+    const captured = hit.captured
+    const rect =
+      captured.viewportRect ||
+      ns.geom.pageToViewport(captured.anchor.rect || captured.anchor.pageRect || { x: 0, y: 0, w: 0, h: 0 })
+    const viewport = viewportSize()
+    const cropRect = cropRectForViewport(rect, viewport)
+    const draft = buildDraft(captured.anchor, '', '')
+    draft.snapshot = {
+      at: new Date().toISOString(),
+      viewport: snapshotViewport(),
+      rect: cropRect,
+    }
+    return send(MSG.background.submit, { record: draft, cropRect, viewport })
+      .then(normalizeReply)
+      .then((normalized) => {
+        if (normalized.ok === false) {
+          const reason = replyError(normalized) || t('sendFailed')
+          if (ui) ui.toast(reason, 'error')
+          return { ok: false, error: reason }
+        }
+        if (normalized.record && typeof normalized.record.id === 'string') upsertRecord(normalized.record)
+        else void queryRecords()
+        if (ui) ui.toast(t('savedMark'), 'ok')
+        return { ok: true, record: normalized.record }
+      })
   }
 
   /**
@@ -1585,13 +1660,52 @@
    * (paste, spellcheck), and inside our own chrome.
    */
   function onContextMenu(event) {
-    if (!state.active || !ui) return
-    if (!state.exitOnRightClick) return
+    if (!ui) return
     if (ns.text.isOurs(event.target)) return
-    if (ui.isComposerOpen()) return
+    if (state.active) {
+      if (!state.exitOnRightClick) return
+      if (ui.isComposerOpen()) return
+      event.preventDefault()
+      event.stopPropagation()
+      leaveMode('contextmenu')
+      return
+    }
+    if (!isEmbeddedWebview() || typeof ui.openContextMenu !== 'function') return
     event.preventDefault()
     event.stopPropagation()
-    leaveMode('contextmenu')
+    const x = Number(event.clientX) || 0
+    const y = Number(event.clientY) || 0
+    const hit = captureElementAt(x, y)
+    const items = [
+      {
+        id: 'enter-mode',
+        label: t('ctxEnterMode'),
+        onSelect: () => enterMode('user'),
+      },
+    ]
+    if (hit) {
+      items.push({
+        id: 'send-element',
+        label: fill(t('ctxSendElement'), { description: hit.description }),
+        title: hit.description,
+        onSelect: () => {
+          void quickSendElementAt(x, y, hit.captured)
+        },
+      })
+    }
+    items.push(
+      { separator: true },
+      {
+        id: 'inspect',
+        label: t('ctxInspect'),
+        onSelect: () => {
+          void send(EMBEDDED_MSG.inspect, { x: Math.round(x), y: Math.round(y) }).then((reply) => {
+            if (!normalizeReply(reply).ok && ui) ui.toast(t('devtoolsUnavailable'))
+          })
+        },
+      },
+    )
+    ui.openContextMenu({ x, y, items })
   }
 
   /** Shift means "select text", so it gets a pointer guide of its own. */
@@ -1632,7 +1746,20 @@
       handleHierarchyKey(event)
       return
     }
+    if (isEmbeddedWebview() && event.key === 'F12') {
+      event.preventDefault()
+      event.stopPropagation()
+      void send(EMBEDDED_MSG.devtools, {}).then((reply) => {
+        if (!normalizeReply(reply).ok && ui) ui.toast(t('devtoolsUnavailable'))
+      })
+      return
+    }
     if (event.key !== 'Escape') return
+    if (ui && typeof ui.closeContextMenu === 'function' && ui.closeContextMenu()) {
+      event.preventDefault()
+      event.stopPropagation()
+      return
+    }
     if (!ui || !state.active) return
     // An open composer handles its own Esc: window capture runs first, so it
     // must not steal the key from the textarea.
@@ -2010,6 +2137,15 @@
     if (type === MSG.content.captureRestore) {
       restoreOwnLayer()
       return Promise.resolve({ ok: true })
+    }
+    if (type === EMBEDDED_MSG.inspectAt) {
+      const hit = captureElementAt(Number(flat.x) || 0, Number(flat.y) || 0)
+      return Promise.resolve(
+        hit ? { ok: true, description: hit.description, anchor: hit.captured.anchor } : { ok: false },
+      )
+    }
+    if (type === EMBEDDED_MSG.quickSendElement) {
+      return quickSendElementAt(Number(flat.x) || 0, Number(flat.y) || 0)
     }
     return undefined
   }
