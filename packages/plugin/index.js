@@ -161,12 +161,29 @@ export async function apply(ctx, config = {}) {
     'dsh-marker: annotation mentions',
   )
 
+  /** @type {any} */
+  let connectionWithAuth
+  ctx.inject(['connection', 'connection.authentication'], (connCtx) => {
+    connectionWithAuth = connCtx.connection
+    return () => {
+      connectionWithAuth = undefined
+    }
+  })
+
   ctx.inject(['webServer'], (webCtx) => {
     // The five GUI routes share one gate: the host Connection fence where it
     // exists (Host/Origin checks against rebinding, plus the browser session
     // the page holds), the same-origin header where it does not. Read per
     // request because plugin load order is a deployment fact.
-    const pageGate = createPageGate({ get: (service) => ctx.get(service), logger })
+    const pageGate = createPageGate({
+      get: (service) => {
+        if (service !== 'connection') return ctx.get(service)
+        if (connectionWithAuth !== undefined) return connectionWithAuth
+        const raw = ctx.get('connection')
+        return typeof raw?.requestRejection === 'function' ? raw : undefined
+      },
+      logger,
+    })
 
     webCtx.effect(() => bridge.attach(webCtx.webServer), 'dsh-marker: /ext/anno bridge')
     webCtx.effect(
