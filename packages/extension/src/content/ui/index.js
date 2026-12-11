@@ -344,6 +344,17 @@
       closeContextMenu,
       isContextMenuOpen: () => state.contextMenuOpen,
       setCaptureSuppressed,
+      setTheme(tokens) {
+        if (!tokens || typeof tokens !== 'object') return
+        for (const [key, value] of Object.entries(tokens)) {
+          if (typeof key !== 'string' || !key.startsWith('--')) continue
+          if (typeof value === 'string' && value.trim() !== '') {
+            host.style.setProperty(key, value.trim())
+          } else {
+            host.style.removeProperty(key)
+          }
+        }
+      },
       destroy() {
         global.removeEventListener('resize', onResize, true)
         global.removeEventListener('scroll', onResize, true)

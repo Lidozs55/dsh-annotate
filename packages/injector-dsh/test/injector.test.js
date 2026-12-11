@@ -35,7 +35,18 @@ function createFakeDomContext() {
       this.value = ''
       this.disabled = false
       this.dataset = {}
-      this.style = { setProperty() {} }
+      const styleProps = new Map()
+      this.style = {
+        setProperty(k, v) {
+          styleProps.set(k, String(v))
+        },
+        getPropertyValue(k) {
+          return styleProps.get(k) || ''
+        },
+        removeProperty(k) {
+          styleProps.delete(k)
+        },
+      }
       this.children = []
       this.attributes = new Map()
       this.listeners = new Map()
@@ -563,4 +574,30 @@ test('HUD stylesheet aligns with DSH neutral charcoal theme instead of cold slat
   assert.ok(bundle.includes('--panel: #121214;'))
   assert.equal(bundle.includes('--chrome-solid: #111827;'), false)
   assert.equal(bundle.includes('--panel: #0b1220;'), false)
+})
+
+test('anno.theme overrides Shadow DOM host CSS variables dynamically for DSH default/skin themes', async () => {
+  const ctx = createFakeDomContext()
+  const bundle = await buildContentBundle()
+  vm.runInContext(bundle, ctx)
+
+  const reply = await vm.runInContext(
+    `globalThis.__DSH_ANNO__.receive({
+      type: 'anno.theme',
+      tokens: {
+        '--chrome-solid': 'rgb(255, 255, 255)',
+        '--panel': 'rgb(245, 245, 245)',
+        '--ink': 'rgb(34, 34, 34)',
+        '--accent': 'rgb(77, 107, 254)',
+      },
+    })`,
+    ctx,
+  )
+  assert.equal(reply.ok, true)
+  const host = ctx.document.documentElement.children.find((el) => el.id === 'dsh-anno-root')
+  assert.ok(host)
+  assert.equal(host.style.getPropertyValue('--chrome-solid'), 'rgb(255, 255, 255)')
+  assert.equal(host.style.getPropertyValue('--panel'), 'rgb(245, 245, 245)')
+  assert.equal(host.style.getPropertyValue('--ink'), 'rgb(34, 34, 34)')
+  assert.equal(host.style.getPropertyValue('--accent'), 'rgb(77, 107, 254)')
 })

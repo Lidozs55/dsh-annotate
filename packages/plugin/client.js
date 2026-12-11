@@ -805,6 +805,100 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /**
+     * Read DSH's active theme tokens (`--dsw-*`, respecting both the built-in
+     * light/dark palette and any user skin plugin) and map them to the HUD's
+     * Shadow DOM CSS custom properties.
+     * @returns {Record<string, string>}
+     */
+    function readHostThemeTokens() {
+      if (typeof window.getComputedStyle !== 'function' || !document.documentElement) return {}
+      const style = window.getComputedStyle(document.documentElement)
+      const pick = (...names) => {
+        for (const name of names) {
+          const val = style.getPropertyValue(name)?.trim()
+          if (val) return val
+        }
+        return ''
+      }
+
+      const bgLayer1 = pick('--dsw-alias-bg-layer-1')
+      const bgModule = pick('--dsw-alias-bg-module-platform', '--dsw-specific-input-major', '--dsw-alias-bg-layer-2')
+      const inputMajor = pick('--dsw-specific-input-major')
+      const labelPrimary = pick('--dsw-alias-label-primary')
+      const labelSecondary = pick('--dsw-alias-label-secondary')
+      const labelTertiary = pick('--dsw-alias-label-tertiary', '--dsw-alias-label-caption')
+      const labelOnPrimary = pick('--dsw-alias-label-primary-foreground')
+      const borderL2 = pick('--dsw-alias-border-l2')
+      const hoverBg = pick('--dsw-alias-interactive-bg-hover')
+      const accent = pick(
+        '--dsw-alias-button-primary-fill',
+        '--dsw-alias-state-business-primary',
+        '--dsw-alias-brand-primary',
+      )
+      const accentHover = pick('--dsw-alias-button-primary-hover')
+      const accentLine = pick('--dsw-alias-state-business-primary', '--dsw-alias-brand-primary')
+      const danger = pick('--dsw-alias-state-error-primary')
+      const warn = pick('--dsw-alias-state-warn-primary')
+      const elevation = pick('--dsw-elevation-panel')
+      const fontFamily = pick('--dsw-font-family')
+
+      if (!bgLayer1 && !labelPrimary && !accent) return {}
+
+      const isDark = document.body ? document.body.hasAttribute('data-ds-dark-theme') : true
+      /** @type {Record<string, string>} */
+      const tokens = {}
+
+      if (bgLayer1) {
+        tokens['--chrome-solid'] = bgLayer1
+        tokens['--chrome'] = `color-mix(in srgb, ${bgLayer1} 96%, transparent)`
+      }
+      if (bgModule || bgLayer1) tokens['--panel'] = bgModule || bgLayer1
+      tokens['--field'] = inputMajor || (isDark ? 'rgba(255, 255, 255, 0.05)' : 'rgba(0, 0, 0, 0.04)')
+      tokens['--fill'] = hoverBg || (isDark ? 'rgba(255, 255, 255, 0.06)' : 'rgba(0, 0, 0, 0.05)')
+      tokens['--fill-quiet'] = isDark ? 'rgba(255, 255, 255, 0.04)' : 'rgba(0, 0, 0, 0.03)'
+      tokens['--wash'] = hoverBg || (isDark ? 'rgba(255, 255, 255, 0.1)' : 'rgba(0, 0, 0, 0.08)')
+      tokens['--wash-strong'] = isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.12)'
+
+      if (borderL2) {
+        tokens['--line-faint'] = borderL2
+        tokens['--line-soft'] = borderL2
+        tokens['--line'] = borderL2
+        tokens['--line-strong'] = borderL2
+      } else if (!isDark) {
+        tokens['--line-faint'] = 'rgba(0, 0, 0, 0.08)'
+        tokens['--line-soft'] = 'rgba(0, 0, 0, 0.12)'
+        tokens['--line'] = 'rgba(0, 0, 0, 0.14)'
+        tokens['--line-strong'] = 'rgba(0, 0, 0, 0.18)'
+      }
+
+      if (labelPrimary) {
+        tokens['--ink'] = labelPrimary
+        tokens['--ink-hi'] = labelPrimary
+      }
+      if (labelSecondary) {
+        tokens['--ink-soft'] = labelSecondary
+        tokens['--text-dim'] = labelSecondary
+      }
+      if (labelTertiary) {
+        tokens['--ink-faint'] = labelTertiary
+        tokens['--mute'] = labelTertiary
+      }
+      if (labelOnPrimary) tokens['--white'] = labelOnPrimary
+      if (accent) tokens['--accent'] = accent
+      if (accentHover) tokens['--accent-hover'] = accentHover
+      if (accentLine) tokens['--accent-line'] = accentLine
+      if (danger) tokens['--danger'] = danger
+      if (warn) tokens['--warn'] = warn
+      if (elevation) {
+        tokens['--shadow-panel'] = elevation
+        tokens['--shadow-card'] = elevation
+      }
+      if (fontFamily) tokens['--font-ui'] = fontFamily
+
+      return tokens
+    }
+
     /** @param {any} webview */
     function toggleWebviewDevTools(webview) {
       if (!webview || typeof webview.openDevTools !== 'function') {
@@ -907,6 +1001,12 @@ window.__ModuleLoader__.load({
             const bundle = await fetchWebviewBundle()
             if (disposed || localDisposed) return
             await webview.executeJavaScript(bundle)
+            const tokens = readHostThemeTokens()
+            if (Object.keys(tokens).length > 0) {
+              await webview.executeJavaScript(
+                `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.receive(${JSON.stringify({ type: 'anno.theme', tokens })})`,
+              )
+            }
             await drainOnce()
             trace('webview-injected')
           } catch {
@@ -1025,6 +1125,46 @@ window.__ModuleLoader__.load({
         return null
       }
 
+      let lastThemeJson = ''
+      let themeSyncTimer = 0
+      function syncThemeToAll() {
+        if (disposed) return
+        const tokens = readHostThemeTokens()
+        if (Object.keys(tokens).length === 0) return
+        const serialized = JSON.stringify(tokens)
+        if (serialized === lastThemeJson) return
+        lastThemeJson = serialized
+        for (const controller of [...controllers.values()]) {
+          void controller.receive({ type: 'anno.theme', tokens })
+        }
+      }
+      function scheduleThemeSync() {
+        if (disposed || themeSyncTimer) return
+        themeSyncTimer = setTimeout(() => {
+          themeSyncTimer = 0
+          syncThemeToAll()
+        }, 50)
+      }
+
+      /** @type {MutationObserver | null} */
+      let themeObserver = null
+      if (typeof window.MutationObserver === 'function' && document.documentElement) {
+        themeObserver = new window.MutationObserver(() => scheduleThemeSync())
+        themeObserver.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['class', 'style', 'data-theme', 'data-ds-dark-theme'],
+        })
+        if (document.body) {
+          themeObserver.observe(document.body, {
+            attributes: true,
+            attributeFilter: ['class', 'style', 'data-theme', 'data-ds-dark-theme'],
+          })
+        }
+        if (document.head) {
+          themeObserver.observe(document.head, { childList: true, subtree: true })
+        }
+      }
+
       const onKeyDown = (event) => {
         if (!event || event.repeat || event.key !== 'F12') return
         const target = focusedWebview()
@@ -1037,6 +1177,11 @@ window.__ModuleLoader__.load({
 
       return () => {
         disposed = true
+        if (themeSyncTimer) {
+          clearTimeout(themeSyncTimer)
+          themeSyncTimer = 0
+        }
+        themeObserver?.disconnect()
         observer?.disconnect()
         stopEvents()
         window.removeEventListener('keydown', onKeyDown, true)
@@ -1049,6 +1194,8 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'uiConversation'],
       /** The draft composition this plugin owns; exported for its unit test. */
       composeDraft,
+      /** Host `--dsw-*` theme reader; exported for its unit test. */
+      readHostThemeTokens,
       apply(ctx) {
         window.__DSH_ANNO_CONTEXT__ = ctx
         mark('data-dsh-anno-hovercard', HoverCard === undefined ? 'unavailable' : 'primitives')

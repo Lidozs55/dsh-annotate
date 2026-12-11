@@ -228,3 +228,58 @@ test('registerWebviewRoutes enforces pageGate, serves bundle, and handles RPC', 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('client readHostThemeTokens maps DSH --dsw-* variables in both light and dark modes', async () => {
+  const { readFileSync } = await import('node:fs')
+  const vm = await import('node:vm')
+  const clientSource = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+
+  let loaded = null
+  const vars = {
+    '--dsw-alias-bg-layer-1': '#ffffff',
+    '--dsw-alias-bg-module-platform': '#f7f7f8',
+    '--dsw-alias-label-primary': '#222222',
+    '--dsw-alias-label-secondary': '#666666',
+    '--dsw-alias-border-l2': 'rgba(0, 0, 0, 0.12)',
+    '--dsw-alias-button-primary-fill': '#4d6bfe',
+  }
+  let darkAttr = false
+
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(mod) {
+          loaded = mod.factory(() => ({ createElement: () => ({}) }))
+        },
+      },
+      getComputedStyle: () => ({
+        getPropertyValue: (name) => vars[name] || '',
+      }),
+    },
+    document: {
+      documentElement: {},
+      body: {
+        hasAttribute: (attr) => attr === 'data-ds-dark-theme' && darkAttr,
+      },
+    },
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  }
+  vm.runInNewContext(clientSource, sandbox)
+
+  const lightTokens = loaded.readHostThemeTokens()
+  assert.equal(lightTokens['--chrome-solid'], '#ffffff')
+  assert.equal(lightTokens['--panel'], '#f7f7f8')
+  assert.equal(lightTokens['--ink'], '#222222')
+  assert.equal(lightTokens['--accent'], '#4d6bfe')
+  assert.equal(lightTokens['--field'], 'rgba(0, 0, 0, 0.04)')
+
+  darkAttr = true
+  vars['--dsw-alias-bg-layer-1'] = '#232324'
+  const darkTokens = loaded.readHostThemeTokens()
+  assert.equal(darkTokens['--chrome-solid'], '#232324')
+  assert.equal(darkTokens['--field'], 'rgba(255, 255, 255, 0.05)')
+})

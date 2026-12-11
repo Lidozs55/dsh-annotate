@@ -60,6 +60,7 @@
     inspect: 'anno.inspect',
     inspectAt: 'anno.inspectAt',
     quickSendElement: 'anno.quickSendElement',
+    theme: 'anno.theme',
   }
 
   const api = global.browser || global.chrome || null
@@ -113,6 +114,8 @@
     selectionGesture: false,
     /** Leave annotation mode after a successful send (pref, default off). */
     exitAfterSend: false,
+    /** Host-synced CSS custom properties for embedded `<webview>` theming. */
+    themeTokens: null,
     /** Leave annotation mode on a page right-click (pref, default on). */
     exitOnRightClick: true,
     consoleErrors: [],
@@ -2147,6 +2150,13 @@
     if (type === EMBEDDED_MSG.quickSendElement) {
       return quickSendElementAt(Number(flat.x) || 0, Number(flat.y) || 0)
     }
+    if (type === EMBEDDED_MSG.theme) {
+      if (flat.tokens && typeof flat.tokens === 'object') {
+        state.themeTokens = flat.tokens
+        if (ui && typeof ui.setTheme === 'function') ui.setTheme(flat.tokens)
+      }
+      return Promise.resolve({ ok: true })
+    }
     return undefined
   }
 
@@ -2177,6 +2187,9 @@
       onBadgeLines: badgeLines,
     })
     ui.mount()
+    if (state.themeTokens && typeof ui.setTheme === 'function') {
+      ui.setTheme(state.themeTokens)
+    }
     // The shadow root exists only now: before this every event target is a
     // page node, and `claimTypingKey` would have nothing to claim.
     state.uiMounted = true
