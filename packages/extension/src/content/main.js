@@ -54,11 +54,13 @@
     prefs: 'anno.prefs',
   }
 
-  /** Embedded <webview>-only messages (not part of the WebExtension contract). */
+  /** Embedded DSH Desktop <webview> / host-only messages (not part of the WebExtension contract). */
   const EMBEDDED_MSG = {
     inspectAt: 'anno.inspectAt',
     quickSendElement: 'anno.quickSendElement',
     theme: 'anno.theme',
+    deactivate: 'anno.deactivate',
+    modeChanged: 'anno.mode.changed',
   }
 
   const api = global.browser || global.chrome || null
@@ -752,6 +754,9 @@
       // The marks already on the page move from the text itself to the overlay:
       // the page may not carry our nodes while a capture is reading it.
       refreshRecords({ mode: 'all' })
+      if (isEmbeddedWebview() && state.activeSource !== 'sync') {
+        void send(EMBEDDED_MSG.modeChanged, { active: true, source: state.activeSource })
+      }
     } else {
       syncHud()
     }
@@ -792,6 +797,9 @@
       void send(MSG.background.pickResult, { pickId: pick.pickId, ok: false, reason: 'cancelled' })
     }
     refreshRecords({ mode: 'stale' })
+    if (isEmbeddedWebview() && reason !== 'sync') {
+      void send(EMBEDDED_MSG.modeChanged, { active: false, source: String(reason || '') })
+    }
   }
 
   function toggleMode() {
@@ -1442,6 +1450,12 @@
       ui.setCursor({ x, y })
       return
     }
+    if (isWebviewPoint(x, y)) {
+      resetHoverChain()
+      ui.setHover(null)
+      ui.setCursor(null)
+      return
+    }
     ui.setCursor({ x, y })
     const subject = subjectFor(ns.anchor.meaningfulAt(x, y))
     if (!subject) {
@@ -1486,7 +1500,7 @@
 
   function onPointerDown(event) {
     if (!state.active || event.button !== 0) return
-    if (ns.text.isOurs(event.target)) return
+    if (ns.text.isOurs(event.target) || isWebviewTarget(event.target)) return
     const mode = activeMode()
     state.hoverPoint = { x: event.clientX, y: event.clientY }
     state.pointer.startX = event.clientX
@@ -1597,7 +1611,7 @@
       return
     }
     if (!wasDown) return
-    if (ns.text.isOurs(event.target)) return
+    if (ns.text.isOurs(event.target) || isWebviewTarget(event.target)) return
     event.preventDefault()
     event.stopPropagation()
     if (ui) ui.setMarquee(null)
@@ -1637,41 +1651,117 @@
 
   function onClickCapture(event) {
     if (!state.active) return
-    if (ns.text.isOurs(event.target)) return
+    if (ns.text.isOurs(event.target) || isWebviewTarget(event.target)) return
     event.preventDefault()
     event.stopPropagation()
   }
 
   function onMouseDownCapture(event) {
     if (!state.active || state.selectionGesture) return
-    if (ns.text.isOurs(event.target)) return
+    if (ns.text.isOurs(event.target) || isWebviewTarget(event.target)) return
     event.preventDefault()
     event.stopPropagation()
   }
 
   function onDragStart(event) {
     if (!state.active) return
-    if (ns.text.isOurs(event.target)) return
+    if (ns.text.isOurs(event.target) || isWebviewTarget(event.target)) return
     event.preventDefault()
   }
 
-  /**
-   * A right click on the page is a way out of annotation mode. It is disabled
-   * while the composer is open, where the context menu belongs to the textarea
-   * (paste, spellcheck), and inside our own chrome.
-   */
-  function onContextMenu(event) {
-    if (!ui) return
-    if (ns.text.isOurs(event.target)) return
-    if (state.active) {
-      if (!state.exitOnRightClick) return
-      if (ui.isComposerOpen()) return
-      event.preventDefault()
-      event.stopPropagation()
-      leaveMode('contextmenu')
-      return
+  function onPointerLeave() {
+    if (!state.active || state.pointer.down || !ui) return
+    resetHoverChain()
+    ui.setHover(null)
+    ui.setCursor(null)
+    ui.setShiftDrop(null)
+  }
+
+  const NON_TEXT_INPUT_TYPES = new Set([
+    'button',
+    'checkbox',
+    'color',
+    'file',
+    'hidden',
+    'image',
+    'radio',
+    'range',
+    'reset',
+    'submit',
+  ])
+
+  function isWebviewTarget(target) {
+    return !!(
+      target &&
+      typeof target === 'object' &&
+      target.nodeType === 1 &&
+      String(target.tagName || '').toUpperCase() === 'WEBVIEW'
+    )
+  }
+
+  function isWebviewPoint(x, y) {
+    if (!document || typeof document.elementsFromPoint !== 'function') return false
+    try {
+      const stack = document.elementsFromPoint(x, y) || []
+      for (const node of stack) {
+        if (!node || node.nodeType !== 1) continue
+        if (ns.text.isOurs(node)) continue
+        return String(node.tagName || '').toUpperCase() === 'WEBVIEW'
+      }
+    } catch {
+      return false
     }
-    if (!isEmbeddedWebview() || typeof ui.openContextMenu !== 'function') return
+    return false
+  }
+
+  function isEditableTarget(target) {
+    if (!target || typeof target !== 'object') return false
+    let node = target.nodeType === 1 ? target : target.parentElement
+    let guard = 0
+    while (node && guard < 16) {
+      guard += 1
+      if (node.isContentEditable === true) return true
+      const tag = String(node.tagName || '').toUpperCase()
+      if (tag === 'TEXTAREA' || tag === 'SELECT') return true
+      if (tag === 'INPUT') {
+        const type = String(node.type || 'text').toLowerCase()
+        return !NON_TEXT_INPUT_TYPES.has(type)
+      }
+      node = node.parentElement
+    }
+    return false
+  }
+
+  function isRightClickOnSelection(event) {
+    const selection = global.getSelection ? global.getSelection() : null
+    if (!selection || selection.isCollapsed || String(selection.toString() || '').trim() === '') return false
+    if (event && event.target && typeof selection.containsNode === 'function') {
+      try {
+        if (selection.containsNode(event.target, true)) return true
+      } catch {
+        // Ignore detached or cross-root nodes.
+      }
+    }
+    const x = Number(event && event.clientX)
+    const y = Number(event && event.clientY)
+    if (!Number.isFinite(x) || !Number.isFinite(y) || selection.rangeCount === 0) return false
+    try {
+      for (let i = 0; i < selection.rangeCount; i += 1) {
+        const rect = selection.getRangeAt(i).getBoundingClientRect()
+        if (rect && rect.width > 0 && rect.height > 0) {
+          if (x >= rect.left - 4 && x <= rect.right + 4 && y >= rect.top - 4 && y <= rect.bottom + 4) {
+            return true
+          }
+        }
+      }
+    } catch {
+      return false
+    }
+    return false
+  }
+
+  function openEmbeddedContextMenu(event) {
+    if (!ui || typeof ui.openContextMenu !== 'function') return
     event.preventDefault()
     event.stopPropagation()
     const x = Number(event.clientX) || 0
@@ -1695,6 +1785,43 @@
       })
     }
     ui.openContextMenu({ x, y, items })
+  }
+
+  /**
+   * Capture-phase right click:
+   * - While active (and composer closed): exits annotation mode.
+   * - While idle in DSH Desktop (`<webview>` or host): `Alt+Right-Click` forces
+   *   our annotation menu even over editable inputs or custom app context menus.
+   */
+  function onContextMenu(event) {
+    if (!ui) return
+    if (ns.text.isOurs(event.target) || isWebviewTarget(event.target)) return
+    if (state.active) {
+      if (!state.exitOnRightClick) return
+      if (ui.isComposerOpen()) return
+      event.preventDefault()
+      event.stopPropagation()
+      leaveMode('contextmenu')
+      return
+    }
+    if (!isEmbeddedWebview()) return
+    if (event.altKey === true && !event.ctrlKey && !event.metaKey) {
+      openEmbeddedContextMenu(event)
+    }
+  }
+
+  /**
+   * Bubble-phase right click for DSH Desktop (`<webview>` and host self-marker):
+   * yields whenever the page or DSH app already claimed `contextmenu`
+   * (`defaultPrevented`), or when the user right-clicked an editable control or
+   * selected text so native Copy/Paste and app menus are never hijacked.
+   */
+  function onContextMenuBubble(event) {
+    if (!ui || state.active || !isEmbeddedWebview()) return
+    if (event.defaultPrevented) return
+    if (ns.text.isOurs(event.target) || isWebviewTarget(event.target)) return
+    if (isEditableTarget(event.target) || isRightClickOnSelection(event)) return
+    openEmbeddedContextMenu(event)
   }
 
   /** Shift means "select text", so it gets a pointer guide of its own. */
@@ -2046,7 +2173,8 @@
     // The keyboard command toggles; the popup's button enters. A button that
     // reads "Annotate this page" must never leave the mode it names.
     if (message.mode === 'enter') {
-      if (!state.active) enterMode('user')
+      const source = message.source === 'sync' ? 'sync' : 'user'
+      if (!state.active) enterMode(source, { skipSelection: source === 'sync' })
       return
     }
     toggleMode()
@@ -2128,6 +2256,10 @@
     if (type === EMBEDDED_MSG.quickSendElement) {
       return quickSendElementAt(Number(flat.x) || 0, Number(flat.y) || 0)
     }
+    if (type === EMBEDDED_MSG.deactivate) {
+      leaveMode(flat.source === 'sync' ? 'sync' : 'host')
+      return Promise.resolve({ ok: true })
+    }
     if (type === EMBEDDED_MSG.theme) {
       if (flat.tokens && typeof flat.tokens === 'object') {
         state.themeTokens = flat.tokens
@@ -2183,6 +2315,10 @@
     global.addEventListener('click', onClickCapture, true)
     global.addEventListener('dragstart', onDragStart, true)
     global.addEventListener('contextmenu', onContextMenu, true)
+    global.addEventListener('contextmenu', onContextMenuBubble, false)
+    if (document && document.documentElement && typeof document.documentElement.addEventListener === 'function') {
+      document.documentElement.addEventListener('pointerleave', onPointerLeave, false)
+    }
     global.addEventListener('scroll', onViewportChange, true)
     global.addEventListener('resize', onViewportChange, true)
     ns.receive = onRuntimeMessage
