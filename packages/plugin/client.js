@@ -899,6 +899,18 @@ window.__ModuleLoader__.load({
       return tokens
     }
 
+    /** True when running inside DSH Desktop's Electron renderer (not a regular web browser). */
+    function isDshDesktopHost() {
+      try {
+        const protocol = String(window.location?.protocol || '')
+        if (protocol === 'dsh-app:') return true
+        const ua = String(window.navigator?.userAgent || '')
+        return /\bElectron\b/i.test(ua)
+      } catch {
+        return false
+      }
+    }
+
     /** @param {any} node */
     function isWebviewElement(node) {
       return (
@@ -910,16 +922,132 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Discover and persistently manage every embedded `<webview>` in the DSH
-     * Desktop renderer, injecting the content-script bundle idempotently,
-     * polling its `__DSH_ANNO_HOST__` outbox, and forwarding host SSE events
-     * back into the guest.
+     * Unified DSH Desktop annotation coordinator:
+     * 1. Mounts self-annotation directly onto the DSH Desktop host window
+     *    (`dsh-app://app/`) with an in-process RPC bridge, restoring Web-like
+     *    self-annotation without conflicting with external browser extensions.
+     * 2. Discovers and persistently manages every embedded `<webview>` guest.
+     * 3. Synchronizes annotation mode (`Alt+Shift+A`, `Esc`, HUD Exit, right-click
+     *    entry/exit), `--dsw-*` theme tokens, and Host SSE events across the host
+     *    and all `<webview>` surfaces so they behave as one global marker.
      * @returns {() => void} disposer
      */
     function mountWebviewBridge() {
       /** @type {Map<any, { inject: () => Promise<void>, receive: (msg: any) => Promise<void>, dispose: () => void }>} */
       const controllers = new Map()
       let disposed = false
+      let globalModeActive = false
+      let hostSurfaceActive = false
+      /** @type {HTMLScriptElement | null} */
+      let selfBundleScript = null
+
+      /** @param {any} message */
+      function sendToHostSurface(message) {
+        if (disposed || !hostSurfaceActive) return
+        try {
+          window.__DSH_ANNO_HOST__?.receive?.(message)
+        } catch {
+          // Ignore host surface dispatch errors.
+        }
+      }
+
+      /**
+       * Broadcast annotation mode enter/exit from one surface (`'host'` or a
+       * `<webview>` node) to every other surface so the whole DSH Desktop window
+       * acts as a single global marker.
+       * @param {'host' | any} origin
+       * @param {boolean} active
+       */
+      function syncModeAcrossSurfaces(origin, active) {
+        globalModeActive = active === true
+        const message = globalModeActive
+          ? { type: 'anno.activate', mode: 'enter', source: 'sync' }
+          : { type: 'anno.deactivate', source: 'sync' }
+        if (origin !== 'host') sendToHostSurface(message)
+        for (const [wv, controller] of [...controllers.entries()]) {
+          if (wv !== origin) void controller.receive(message)
+        }
+      }
+
+      function mountHostSelfAnnotation() {
+        if (!isDshDesktopHost()) return
+        if (window.__DSH_ANNO__?.booted) {
+          hostSurfaceActive = typeof window.__DSH_ANNO_HOST__?.receive === 'function'
+          return
+        }
+        if (!document.head || typeof document.createElement !== 'function') return
+
+        /** @type {Set<(msg: any) => void>} */
+        const hostListeners = new Set()
+        window.__DSH_ANNO_BRIDGE__ = {
+          surface: 'host',
+          send(message) {
+            if (message && message.type === 'anno.mode.changed') {
+              syncModeAcrossSurfaces('host', message.active === true)
+              return Promise.resolve({ ok: true })
+            }
+            return sendWebviewRpc(message)
+          },
+          onMessage(listener) {
+            if (typeof listener === 'function') hostListeners.add(listener)
+          },
+        }
+        window.__DSH_ANNO_HOST__ = {
+          drain() {
+            return []
+          },
+          resolve() {
+            return false
+          },
+          receive(message) {
+            const ns = window.__DSH_ANNO__
+            if (ns && typeof ns.receive === 'function') {
+              try {
+                return ns.receive(message)
+              } catch {
+                return undefined
+              }
+            }
+            for (const listener of hostListeners) {
+              try {
+                listener(message)
+              } catch {
+                // Isolate host listener errors.
+              }
+            }
+            return undefined
+          },
+        }
+
+        const existing = document.head.querySelector?.('script[data-dsh-anno="self-bundle"]')
+        if (existing) {
+          hostSurfaceActive = true
+          return
+        }
+
+        const script = document.createElement('script')
+        script.dataset.dshAnno = 'self-bundle'
+        script.src = `${window.location.origin}${WEBVIEW_BUNDLE_PATH}`
+        script.onload = () => {
+          if (disposed) return
+          hostSurfaceActive = true
+          const tokens = readHostThemeTokens()
+          if (Object.keys(tokens).length > 0) {
+            sendToHostSurface({ type: 'anno.theme', tokens })
+          }
+          if (globalModeActive) {
+            sendToHostSurface({ type: 'anno.activate', mode: 'enter', source: 'sync' })
+          }
+          trace('host-self-injected')
+        }
+        script.onerror = () => {
+          trace('host-self-failed')
+        }
+        selfBundleScript = script
+        document.head.appendChild(script)
+      }
+
+      mountHostSelfAnnotation()
 
       function attach(webview) {
         if (disposed || !isWebviewElement(webview) || controllers.has(webview)) return
@@ -938,7 +1066,13 @@ window.__ModuleLoader__.load({
             for (const item of items) {
               if (disposed || localDisposed) return
               if (!item || typeof item !== 'object') continue
-              const reply = await sendWebviewRpc(item.message)
+              let reply
+              if (item.message && item.message.type === 'anno.mode.changed') {
+                syncModeAcrossSurfaces(webview, item.message.active === true)
+                reply = { ok: true }
+              } else {
+                reply = await sendWebviewRpc(item.message)
+              }
               if (disposed || localDisposed) return
               await webview.executeJavaScript(
                 `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.resolve(${JSON.stringify(item.id)}, ${JSON.stringify(reply ?? null)})`,
@@ -961,6 +1095,11 @@ window.__ModuleLoader__.load({
             if (Object.keys(tokens).length > 0) {
               await webview.executeJavaScript(
                 `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.receive(${JSON.stringify({ type: 'anno.theme', tokens })})`,
+              )
+            }
+            if (globalModeActive) {
+              await webview.executeJavaScript(
+                `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.receive(${JSON.stringify({ type: 'anno.activate', mode: 'enter', source: 'sync' })})`,
               )
             }
             await drainOnce()
@@ -1043,7 +1182,7 @@ window.__ModuleLoader__.load({
         observer.observe(document.documentElement, { childList: true, subtree: true })
       }
 
-      // Forward host-side SSE events into every attached embedded <webview>.
+      // Forward host-side SSE events into the host self-marker and every embedded <webview>.
       const stopEvents = listenForEvents((event) => {
         if (!event || typeof event !== 'object') return
         let forwarded = null
@@ -1061,6 +1200,7 @@ window.__ModuleLoader__.load({
           forwarded = { type: 'anno.pick.cancel', pickId: event.pickId, reason: event.reason }
         }
         if (!forwarded) return
+        sendToHostSurface(forwarded)
         for (const controller of [...controllers.values()]) {
           void controller.receive(forwarded)
         }
@@ -1075,8 +1215,10 @@ window.__ModuleLoader__.load({
         const serialized = JSON.stringify(tokens)
         if (serialized === lastThemeJson) return
         lastThemeJson = serialized
+        const themeMsg = { type: 'anno.theme', tokens }
+        sendToHostSurface(themeMsg)
         for (const controller of [...controllers.values()]) {
-          void controller.receive({ type: 'anno.theme', tokens })
+          void controller.receive(themeMsg)
         }
       }
       function scheduleThemeSync() {
@@ -1107,7 +1249,13 @@ window.__ModuleLoader__.load({
       }
 
       return () => {
+        if (hostSurfaceActive) {
+          sendToHostSurface({ type: 'anno.deactivate', source: 'sync' })
+          hostSurfaceActive = false
+        }
         disposed = true
+        selfBundleScript?.remove?.()
+        selfBundleScript = null
         if (themeSyncTimer) {
           clearTimeout(themeSyncTimer)
           themeSyncTimer = 0
@@ -1126,6 +1274,8 @@ window.__ModuleLoader__.load({
       composeDraft,
       /** Host `--dsw-*` theme reader; exported for its unit test. */
       readHostThemeTokens,
+      /** DSH Desktop renderer detector; exported for its unit test. */
+      isDshDesktopHost,
       apply(ctx) {
         window.__DSH_ANNO_CONTEXT__ = ctx
         mark('data-dsh-anno-hovercard', HoverCard === undefined ? 'unavailable' : 'primitives')

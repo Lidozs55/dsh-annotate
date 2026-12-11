@@ -283,3 +283,51 @@ test('client readHostThemeTokens maps DSH --dsw-* variables in both light and da
   assert.equal(darkTokens['--chrome-solid'], '#232324')
   assert.equal(darkTokens['--field'], 'rgba(255, 255, 255, 0.05)')
 })
+
+test('client isDshDesktopHost detects dsh-app:// and Electron while excluding regular browsers', async () => {
+  const { readFileSync } = await import('node:fs')
+  const vm = await import('node:vm')
+  const clientSource = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+
+  const loadWith = (protocol, userAgent) => {
+    let loaded = null
+    const sandbox = {
+      window: {
+        location: { protocol, origin: `${protocol}//app` },
+        navigator: { userAgent },
+        __ModuleLoader__: {
+          load(mod) {
+            loaded = mod.factory(() => ({ createElement: () => ({}) }))
+          },
+        },
+      },
+      document: { documentElement: {}, body: null },
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    }
+    vm.runInNewContext(clientSource, sandbox)
+    return loaded
+  }
+
+  assert.equal(loadWith('dsh-app:', 'Mozilla/5.0').isDshDesktopHost(), true)
+  assert.equal(loadWith('http:', 'Mozilla/5.0 Electron/33.0.0 Chrome/130.0').isDshDesktopHost(), true)
+  assert.equal(loadWith('http:', 'Mozilla/5.0 Firefox/132.0').isDshDesktopHost(), false)
+  assert.equal(loadWith('https:', 'Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36').isDshDesktopHost(), false)
+})
+
+test('webview RPC accepts anno.mode.changed gracefully', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-webview-mode-'))
+  try {
+    const store = new AnnotationStore({ dir })
+    await store.load()
+    const bridge = createBridge({ store, token: VALID_TOKEN })
+    const rpc = createWebviewRpcHandler({ bridge })
+    const reply = await rpc({ type: 'anno.mode.changed', active: true, source: 'user' })
+    assert.deepEqual(reply, { ok: true })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

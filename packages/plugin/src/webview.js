@@ -75,6 +75,9 @@ export function createWebviewRpcHandler({ bridge, catalog, provisioner, dirBrows
         case 'anno.status': {
           return { ok: true, ...CONNECTED_STATUS }
         }
+        case 'anno.mode.changed': {
+          return { ok: true }
+        }
         case 'anno.sessions': {
           if (!catalog) return { ok: false, error: 'Session catalog unavailable' }
           const value = await catalog.list({
