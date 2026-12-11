@@ -538,3 +538,162 @@ test('anno.theme overrides Shadow DOM host CSS variables dynamically for DSH def
   assert.equal(host.style.getPropertyValue('--ink'), 'rgb(34, 34, 34)')
   assert.equal(host.style.getPropertyValue('--accent'), 'rgb(77, 107, 254)')
 })
+
+test('Alt+Shift+A toggles mode and emits anno.mode.changed while sync activate/deactivate never loops', async () => {
+  const ctx = createFakeDomContext()
+  const windowListeners = new Map()
+  ctx.addEventListener = (type, fn) => {
+    if (!windowListeners.has(type)) windowListeners.set(type, [])
+    windowListeners.get(type).push(fn)
+  }
+  const bundle = await buildContentBundle()
+  vm.runInContext(bundle, ctx)
+  // Drain initial anno.content.ready
+  vm.runInContext(buildDrainExpression(), ctx)
+
+  // Press Alt+Shift+A -> enters mode and emits anno.mode.changed { active: true }
+  let prevented = false
+  for (const fn of windowListeners.get('keydown') || []) {
+    fn({
+      code: 'KeyA',
+      key: 'A',
+      altKey: true,
+      shiftKey: true,
+      ctrlKey: false,
+      metaKey: false,
+      repeat: false,
+      target: ctx.document.body,
+      preventDefault() {
+        prevented = true
+      },
+      stopPropagation() {},
+    })
+  }
+  assert.equal(prevented, true)
+  const enterOut = vm.runInContext(buildDrainExpression(), ctx)
+  assert.equal(enterOut.length, 1)
+  assert.equal(enterOut[0].message.type, 'anno.mode.changed')
+  assert.equal(enterOut[0].message.active, true)
+
+  // Receiving synced anno.deactivate exits without re-emitting anno.mode.changed
+  await vm.runInContext(buildReceiveExpression({ type: 'anno.deactivate', source: 'sync' }), ctx)
+  assert.equal(vm.runInContext(buildDrainExpression(), ctx).length, 0)
+
+  // Receiving synced anno.activate enters without re-emitting anno.mode.changed
+  await vm.runInContext(buildReceiveExpression({ type: 'anno.activate', mode: 'enter', source: 'sync' }), ctx)
+  assert.equal(vm.runInContext(buildDrainExpression(), ctx).length, 0)
+
+  // Pressing Escape leaves mode and emits anno.mode.changed { active: false }
+  for (const fn of windowListeners.get('keydown') || []) {
+    fn({
+      code: 'Escape',
+      key: 'Escape',
+      altKey: false,
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      repeat: false,
+      target: ctx.document.body,
+      preventDefault() {},
+      stopPropagation() {},
+    })
+  }
+  const exitOut = vm.runInContext(buildDrainExpression(), ctx)
+  assert.equal(exitOut.length, 1)
+  assert.equal(exitOut[0].message.type, 'anno.mode.changed')
+  assert.equal(exitOut[0].message.active, false)
+})
+
+test('non-hijacking right-click yields to defaultPrevented, editable controls, selection, and <webview>, but opens on Alt+Right-Click', async () => {
+  const ctx = createFakeDomContext()
+  const windowListeners = new Map()
+  ctx.addEventListener = (type, fn) => {
+    if (!windowListeners.has(type)) windowListeners.set(type, [])
+    windowListeners.get(type).push(fn)
+  }
+  const input = ctx.document.createElement('input')
+  input.id = 'msg-input'
+  input.type = 'text'
+  input.ownerDocument = ctx.document
+  ctx.document.body.ownerDocument = ctx.document
+  input.parentElement = ctx.document.body
+  input.parentNode = ctx.document.body
+  input.closest = () => null
+  input.getBoundingClientRect = () => ({ left: 0, top: 0, width: 120, height: 32, right: 120, bottom: 32 })
+  input.matches = () => false
+  ctx.document.querySelectorAll = (sel) => (sel === '#msg-input' ? [input] : [])
+  const webview = ctx.document.createElement('webview')
+  ctx.document.body.appendChild(input)
+  ctx.document.body.appendChild(webview)
+  ctx.document.elementsFromPoint = (x) => (x === 99 ? [webview, ctx.document.body] : [input, ctx.document.body])
+  ctx.getComputedStyle = () => ({ display: 'inline-block', visibility: 'visible', opacity: '1' })
+
+  const bundle = await buildContentBundle()
+  vm.runInContext(bundle, ctx)
+
+  const host = ctx.document.documentElement.children.find((el) => el.id === 'dsh-anno-root')
+  const menu = host.shadowRoot.children.find((el) => el.className === 'ctx-menu')
+
+  const fireContextMenu = (ev) => {
+    for (const fn of windowListeners.get('contextmenu') || []) fn(ev)
+  }
+
+  // 1. defaultPrevented (app/page custom context menu) -> yields
+  let prevented = false
+  fireContextMenu({
+    clientX: 10,
+    clientY: 10,
+    defaultPrevented: true,
+    target: ctx.document.body,
+    preventDefault() {
+      prevented = true
+    },
+    stopPropagation() {},
+  })
+  assert.equal(prevented, false)
+  assert.equal(menu.hasAttribute('f-hidden'), true)
+
+  // 2. Editable <input type="text"> -> yields to native Copy/Paste
+  fireContextMenu({
+    clientX: 10,
+    clientY: 10,
+    defaultPrevented: false,
+    target: input,
+    preventDefault() {
+      prevented = true
+    },
+    stopPropagation() {},
+  })
+  assert.equal(prevented, false)
+  assert.equal(menu.hasAttribute('f-hidden'), true)
+
+  // 3. <webview> element on host -> yields to guest + meaningfulAt returns null
+  assert.equal(ctx.__DSH_ANNO__.anchor.meaningfulAt(99, 10), null)
+  fireContextMenu({
+    clientX: 99,
+    clientY: 10,
+    defaultPrevented: false,
+    target: webview,
+    preventDefault() {
+      prevented = true
+    },
+    stopPropagation() {},
+  })
+  assert.equal(prevented, false)
+  assert.equal(menu.hasAttribute('f-hidden'), true)
+
+  // 4. Alt+Right-Click forces our menu open even on editable controls
+  fireContextMenu({
+    clientX: 10,
+    clientY: 10,
+    altKey: true,
+    defaultPrevented: false,
+    target: input,
+    preventDefault() {
+      prevented = true
+    },
+    stopPropagation() {},
+  })
+  assert.equal(prevented, true)
+  assert.equal(menu.hasAttribute('f-hidden'), false)
+})
