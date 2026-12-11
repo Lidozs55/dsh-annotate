@@ -115,6 +115,10 @@
       timeMinutes: '{n} min ago',
       timeHours: '{n} h ago',
       timeDays: '{n} d ago',
+      ctxEnterMode: 'Enter annotation mode',
+      ctxSendElement: 'Send element {description}',
+      ctxInspect: 'Inspect element',
+      devtoolsUnavailable: 'DevTools is unavailable in this build',
     },
     zh: {
       modeAuto: '批注模式',
@@ -215,6 +219,10 @@
       timeMinutes: '{n} 分钟前',
       timeHours: '{n} 小时前',
       timeDays: '{n} 天前',
+      ctxEnterMode: '进入标注模式',
+      ctxSendElement: '发送元素 {description}',
+      ctxInspect: '检查元素',
+      devtoolsUnavailable: '当前版本未启用开发者工具',
     },
   }
 

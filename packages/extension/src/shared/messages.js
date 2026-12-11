@@ -88,3 +88,11 @@ export const STORAGE_KEYS = {
   /** The host that answered last (origin + instanceId), for the 12 h fast path. */
   address: 'anno.address',
 }
+
+/** Embedded DSH Desktop <webview> bridge-only messages (not used by WebExtensions). */
+export const EMBEDDED_WEBVIEW_MESSAGES = {
+  /** Toggle DevTools on the host <webview> (F12). */
+  devtools: 'anno.devtools',
+  /** Open DevTools inspecting the element at (x, y). */
+  inspect: 'anno.inspect',
+}
