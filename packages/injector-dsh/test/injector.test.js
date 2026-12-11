@@ -697,3 +697,109 @@ test('non-hijacking right-click yields to defaultPrevented, editable controls, s
   assert.equal(prevented, true)
   assert.equal(menu.hasAttribute('f-hidden'), false)
 })
+
+test('anno.event ignores records belonging to a different document URL', async () => {
+  const ctx = createFakeDomContext()
+  const bundle = await buildContentBundle()
+  vm.runInContext(bundle, ctx)
+  // Drain initial anno.content.ready
+  const ready = vm.runInContext(buildDrainExpression(), ctx)
+  vm.runInContext(
+    buildResolveExpression(ready[0].id, { ok: true, records: [], status: { connection: 'connected' } }),
+    ctx,
+  )
+
+  // Broadcast from DSH host (`dsh-app://app/`) arriving in `https://example.com/app` must be ignored
+  await vm.runInContext(
+    buildReceiveExpression({
+      type: 'anno.event',
+      event: 'created',
+      record: {
+        id: 'an-host-only-1',
+        url: 'dsh-app://app/',
+        title: 'DSH',
+        state: 'open',
+        createdAt: '2026-12-11T00:00:00Z',
+        anchor: { kind: 'region', pageRect: { x: 10, y: 10, w: 40, h: 20 } },
+        comment: 'from host',
+      },
+    }),
+    ctx,
+  )
+
+  const host = ctx.document.documentElement.children.find((el) => el.id === 'dsh-anno-root')
+  const countBadges = () => {
+    let n = 0
+    const walk = (node) => {
+      if (node.className === 'badge') n += 1
+      for (const child of node.children || []) walk(child)
+    }
+    walk(host.shadowRoot)
+    return n
+  }
+  assert.equal(countBadges(), 0)
+
+  // Broadcast matching this document (`https://example.com/app`) IS accepted and painted
+  await vm.runInContext(
+    buildReceiveExpression({
+      type: 'anno.event',
+      event: 'created',
+      record: {
+        id: 'an-guest-match-1',
+        url: 'https://example.com/app',
+        title: 'Test Page',
+        state: 'open',
+        createdAt: '2026-12-11T00:00:01Z',
+        anchor: { kind: 'region', pageRect: { x: 20, y: 30, w: 80, h: 40 } },
+        comment: 'from guest',
+      },
+    }),
+    ctx,
+  )
+  assert.equal(countBadges(), 1)
+})
+
+test('anno.surface suppressHud hides duplicate guest HUD while still reporting counts to host', async () => {
+  const ctx = createFakeDomContext()
+  const bundle = await buildContentBundle()
+  vm.runInContext(bundle, ctx)
+  // Drain initial ready
+  const ready = vm.runInContext(buildDrainExpression(), ctx)
+  vm.runInContext(
+    buildResolveExpression(ready[0].id, { ok: true, records: [], status: { connection: 'connected' } }),
+    ctx,
+  )
+
+  const host = ctx.document.documentElement.children.find((el) => el.id === 'dsh-anno-root')
+  const hud = host.shadowRoot.children.find((el) => el.className === 'hud')
+  assert.ok(hud)
+
+  // Suppress HUD on guest surface and activate annotation mode
+  await vm.runInContext(buildReceiveExpression({ type: 'anno.surface', suppressHud: true }), ctx)
+  vm.runInContext(buildDrainExpression(), ctx)
+  await vm.runInContext(buildReceiveExpression({ type: 'anno.activate', mode: 'enter', source: 'sync' }), ctx)
+  assert.equal(hud.hasAttribute('f-hidden'), true)
+
+  // Creating a matching record emits anno.counts.changed so the host HUD can aggregate it
+  await vm.runInContext(
+    buildReceiveExpression({
+      type: 'anno.event',
+      event: 'created',
+      record: {
+        id: 'an-guest-count-1',
+        url: 'https://example.com/app',
+        title: 'Test Page',
+        state: 'open',
+        createdAt: '2026-12-11T00:00:02Z',
+        anchor: { kind: 'region', pageRect: { x: 20, y: 30, w: 80, h: 40 } },
+        comment: 'guest mark',
+      },
+    }),
+    ctx,
+  )
+  const out = vm.runInContext(buildDrainExpression(), ctx)
+  const countMsg = out.find((item) => item.message.type === 'anno.counts.changed')
+  assert.ok(countMsg)
+  assert.equal(countMsg.message.total, 1)
+  assert.equal(countMsg.message.resolved, 0)
+})
