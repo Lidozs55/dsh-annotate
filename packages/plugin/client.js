@@ -921,74 +921,108 @@ window.__ModuleLoader__.load({
       )
     }
 
-    /**
-     * Unified DSH Desktop annotation coordinator:
-     * 1. Mounts self-annotation directly onto the DSH Desktop host window
-     *    (`dsh-app://app/`) with an in-process RPC bridge, restoring Web-like
-     *    self-annotation without conflicting with external browser extensions.
-     * 2. Discovers and persistently manages every embedded `<webview>` guest.
-     * 3. Synchronizes annotation mode (`Alt+Shift+A`, `Esc`, HUD Exit, right-click
-     *    entry/exit), `--dsw-*` theme tokens, and Host SSE events across the host
-     *    and all `<webview>` surfaces so they behave as one global marker.
-     * @returns {() => void} disposer
-     */
-    function mountWebviewBridge() {
-      /** @type {Map<any, { inject: () => Promise<void>, receive: (msg: any) => Promise<void>, dispose: () => void }>} */
-      const controllers = new Map()
-      /** @type {Map<'host' | any, { total: number, resolved: number, records: Array<{ id: string, createdAt: string }> }>} */
-      const surfaceState = new Map()
-      let disposed = false
-      let globalModeActive = false
-      let globalHidden = false
-      let hostSurfaceActive = false
-      let lastGlobalIndexJson = ''
-      /** @type {Record<string, number>} */
-      let currentGlobalIndexMap = {}
-      /** @type {HTMLScriptElement | null} */
-      let selfBundleScript = null
-
-      /** Compute HUD vertical offset below Electron's draggable titlebar on DSH Desktop host. */
-      function hostHudOffsetTokens() {
-        let hudTop = 44
-        try {
-          if (typeof document.elementsFromPoint === 'function' && typeof window.getComputedStyle === 'function') {
-            const midX = Math.max(120, Math.floor((Number(window.innerWidth) || 800) / 2))
-            for (const el of document.elementsFromPoint(midX, 8) || []) {
-              if (!el || el.nodeType !== 1) continue
-              const cs = window.getComputedStyle(el)
-              const region = cs.getPropertyValue('-webkit-app-region') || cs.getPropertyValue('app-region') || ''
-              if (String(region).trim() === 'drag') {
-                const rect = el.getBoundingClientRect?.()
-                if (rect && rect.bottom >= 24 && rect.bottom <= 72) {
-                  hudTop = Math.round(rect.bottom) + 8
-                }
-                break
+    /** Compute HUD vertical offset below Electron's draggable titlebar on DSH Desktop host. */
+    function readHostHudOffsetTokens() {
+      let hudTop = 44
+      try {
+        if (typeof document.elementsFromPoint === 'function' && typeof window.getComputedStyle === 'function') {
+          const midX = Math.max(120, Math.floor((Number(window.innerWidth) || 800) / 2))
+          for (const el of document.elementsFromPoint(midX, 8) || []) {
+            if (!el || el.nodeType !== 1) continue
+            const cs = window.getComputedStyle(el)
+            const region = cs.getPropertyValue('-webkit-app-region') || cs.getPropertyValue('app-region') || ''
+            if (String(region).trim() === 'drag') {
+              const rect = el.getBoundingClientRect?.()
+              if (rect && rect.bottom >= 24 && rect.bottom <= 72) {
+                hudTop = Math.round(rect.bottom) + 8
               }
+              break
             }
           }
+        }
+      } catch {
+        // Fall back to default Electron titlebar clearance.
+      }
+      return { '--hud-top': `${hudTop}px`, '--pick-top': `${hudTop + 46}px` }
+    }
+
+    /** @param {unknown} list */
+    function normalizeRecordsSummary(list) {
+      if (!Array.isArray(list)) return []
+      const out = []
+      for (const item of list) {
+        if (!item || typeof item.id !== 'string' || item.id === '') continue
+        out.push({ id: item.id, createdAt: String(item.createdAt || '') })
+      }
+      return out
+    }
+
+    /**
+     * Pure multi-surface coordinator unifying the DSH Desktop host window and
+     * all embedded `<webview>` guests behind one uniform Surface contract:
+     * `{ id, isHost, receive(message), dispose?() }`.
+     *
+     * Owns: global mode sync, hidden sync, single active composer mutex,
+     * unified global 1..N badge numbering (`indexMap`), guest HUD suppression,
+     * bulk clear fan-out, theme sync, and SSE event forwarding.
+     *
+     * @param {{
+     *   sendRpc: (message: any) => Promise<any>,
+     *   readThemeTokens?: () => Record<string, string>,
+     *   readHostHudOffset?: () => Record<string, string>,
+     * }} options
+     */
+    function createSurfaceCoordinator({ sendRpc, readThemeTokens = () => ({}), readHostHudOffset = () => ({}) }) {
+      /** @type {Map<any, { id: any, isHost: boolean, receive: (msg: any) => any, dispose?: () => void }>} */
+      const surfaces = new Map()
+      /** @type {Map<any, { total: number, resolved: number, records: Array<{ id: string, createdAt: string }> }>} */
+      const recordsBySurface = new Map()
+      let active = false
+      let hidden = false
+      let lastIndexJson = ''
+      let lastThemeJson = ''
+      /** @type {Record<string, number>} */
+      let indexMap = {}
+
+      function hasHostSurface() {
+        for (const surface of surfaces.values()) {
+          if (surface.isHost) return true
+        }
+        return false
+      }
+
+      /** @param {any} surface @param {any} message */
+      function deliver(surface, message) {
+        try {
+          return Promise.resolve(surface.receive(message)).catch(() => undefined)
         } catch {
-          // Fall back to default Electron titlebar clearance.
+          return Promise.resolve(undefined)
         }
-        return { '--hud-top': `${hudTop}px`, '--pick-top': `${hudTop + 46}px` }
       }
 
-      function normalizeRecordsSummary(list) {
-        if (!Array.isArray(list)) return []
-        const out = []
-        for (const item of list) {
-          if (!item || typeof item.id !== 'string' || item.id === '') continue
-          out.push({ id: item.id, createdAt: String(item.createdAt || '') })
+      /** @param {any} originId @param {any} message */
+      function broadcastOthers(originId, message) {
+        for (const [id, surface] of [...surfaces.entries()]) {
+          if (id !== originId) void deliver(surface, message)
         }
-        return out
       }
 
-      function syncGlobalCountsAndNumbers(forceBroadcast = false) {
+      /** @param {any} message */
+      function broadcastAll(message) {
+        for (const surface of [...surfaces.values()]) {
+          void deliver(surface, message)
+        }
+      }
+
+      /** @param {boolean} [forceBroadcast] */
+      function syncCountsAndNumbers(forceBroadcast = false) {
         let extraTotal = 0
         let extraResolved = 0
         /** @type {Map<string, { id: string, createdAt: string }>} */
         const merged = new Map()
-        for (const [key, entry] of surfaceState.entries()) {
-          if (key !== 'host') {
+        for (const [id, entry] of recordsBySurface.entries()) {
+          const surface = surfaces.get(id)
+          if (!surface?.isHost) {
             extraTotal += entry.total
             extraResolved += entry.resolved
           }
@@ -1003,83 +1037,204 @@ window.__ModuleLoader__.load({
           return left.id < right.id ? -1 : 1
         })
         /** @type {Record<string, number>} */
-        const indexMap = {}
-        for (let i = 0; i < ordered.length; i += 1) indexMap[ordered[i].id] = i + 1
-        currentGlobalIndexMap = indexMap
-        const indexJson = JSON.stringify(indexMap)
-        const indexChanged = forceBroadcast || indexJson !== lastGlobalIndexJson
-        lastGlobalIndexJson = indexJson
-        sendToHostSurface({
-          type: 'anno.surface',
-          extraCounts: { total: extraTotal, resolved: extraResolved },
-          indexMap,
-        })
-        if (indexChanged) {
-          for (const controller of [...controllers.values()]) {
-            void controller.receive({ type: 'anno.surface', indexMap })
+        const nextMap = {}
+        for (let i = 0; i < ordered.length; i += 1) nextMap[ordered[i].id] = i + 1
+        indexMap = nextMap
+        const serialized = JSON.stringify(indexMap)
+        const changed = forceBroadcast || serialized !== lastIndexJson
+        lastIndexJson = serialized
+
+        for (const surface of [...surfaces.values()]) {
+          if (surface.isHost) {
+            void deliver(surface, {
+              type: 'anno.surface',
+              extraCounts: { total: extraTotal, resolved: extraResolved },
+              indexMap,
+            })
+          } else if (changed) {
+            void deliver(surface, { type: 'anno.surface', indexMap })
           }
         }
       }
 
-      /** @param {'host' | any} origin */
-      function closeComposerOnOtherSurfaces(origin) {
-        const message = { type: 'anno.composer.close' }
-        if (origin !== 'host') sendToHostSurface(message)
-        for (const [wv, controller] of [...controllers.entries()]) {
-          if (wv !== origin) void controller.receive(message)
+      /** Push current theme tokens (plus host-only titlebar offset) to one surface. */
+      function pushThemeToSurface(surface, baseTokens) {
+        const tokens = surface.isHost ? Object.assign({}, baseTokens, readHostHudOffset()) : baseTokens
+        if (Object.keys(tokens).length > 0) {
+          void deliver(surface, { type: 'anno.theme', tokens })
         }
       }
 
-      /** @param {'host' | any} origin @param {boolean} hidden */
-      function syncHiddenAcrossSurfaces(origin, hidden) {
-        globalHidden = hidden === true
-        const message = { type: 'anno.hidden', hidden: globalHidden }
-        if (origin !== 'host') sendToHostSurface(message)
-        for (const [wv, controller] of [...controllers.entries()]) {
-          if (wv !== origin) void controller.receive(message)
+      /** Sync a freshly registered or re-injected surface with current global state. */
+      function syncSurfaceState(surface) {
+        pushThemeToSurface(surface, readThemeTokens())
+        if (surface.isHost) {
+          // Host owns the single unified HUD bar; suppress duplicate HUD on all guests.
+          for (const other of [...surfaces.values()]) {
+            if (!other.isHost) {
+              void deliver(other, { type: 'anno.surface', suppressHud: true, indexMap })
+            }
+          }
+          syncCountsAndNumbers(true)
+        } else if (hasHostSurface()) {
+          void deliver(surface, { type: 'anno.surface', suppressHud: true, indexMap })
         }
+        if (hidden) void deliver(surface, { type: 'anno.hidden', hidden: true })
+        if (active) void deliver(surface, { type: 'anno.activate', mode: 'enter', source: 'sync' })
       }
 
-      /** @param {'all' | 'resolved'} kind */
-      function broadcastClearToGuests(kind) {
-        const message = { type: 'anno.clear', kind: kind === 'resolved' ? 'resolved' : 'all' }
-        for (const controller of [...controllers.values()]) {
-          void controller.receive(message)
-        }
+      /** @param {{ id: any, isHost: boolean, receive: (msg: any) => any, dispose?: () => void }} surface */
+      function registerSurface(surface) {
+        surfaces.set(surface.id, surface)
+        syncSurfaceState(surface)
       }
 
-      /** @param {any} message */
-      function sendToHostSurface(message) {
-        if (disposed || !hostSurfaceActive) return
-        try {
-          window.__DSH_ANNO_HOST__?.receive?.(message)
-        } catch {
-          // Ignore host surface dispatch errors.
-        }
+      /** @param {any} surfaceId */
+      function unregisterSurface(surfaceId) {
+        surfaces.delete(surfaceId)
+        if (recordsBySurface.delete(surfaceId)) syncCountsAndNumbers()
       }
 
       /**
-       * Broadcast annotation mode enter/exit from one surface (`'host'` or a
-       * `<webview>` node) to every other surface so the whole DSH Desktop window
-       * acts as a single global marker.
-       * @param {'host' | any} origin
-       * @param {boolean} active
+       * Single entry point for every outbound message from any surface (host or `<webview>`).
+       * Coordinator-only messages are handled locally; protocol RPCs are forwarded to `sendRpc`.
+       * @param {any} surfaceId
+       * @param {any} message
        */
-      function syncModeAcrossSurfaces(origin, active) {
-        globalModeActive = active === true
-        const message = globalModeActive
-          ? { type: 'anno.activate', mode: 'enter', source: 'sync' }
-          : { type: 'anno.deactivate', source: 'sync' }
-        if (origin !== 'host') sendToHostSurface(message)
-        for (const [wv, controller] of [...controllers.entries()]) {
-          if (wv !== origin) void controller.receive(message)
+      function handleOutbound(surfaceId, message) {
+        const type = message && typeof message === 'object' ? message.type : ''
+        switch (type) {
+          case 'anno.mode.changed': {
+            active = message.active === true
+            const syncMsg = active
+              ? { type: 'anno.activate', mode: 'enter', source: 'sync' }
+              : { type: 'anno.deactivate', source: 'sync' }
+            broadcastOthers(surfaceId, syncMsg)
+            return Promise.resolve({ ok: true })
+          }
+          case 'anno.hidden.changed': {
+            hidden = message.hidden === true
+            broadcastOthers(surfaceId, { type: 'anno.hidden', hidden })
+            return Promise.resolve({ ok: true })
+          }
+          case 'anno.clear.request': {
+            const kind = message.kind === 'resolved' ? 'resolved' : 'all'
+            for (const [id, surface] of [...surfaces.entries()]) {
+              if (id !== surfaceId && !surface.isHost) {
+                void deliver(surface, { type: 'anno.clear', kind })
+              }
+            }
+            return Promise.resolve({ ok: true })
+          }
+          case 'anno.counts.changed': {
+            recordsBySurface.set(surfaceId, {
+              total: Math.max(0, Number(message.total) || 0),
+              resolved: Math.max(0, Number(message.resolved) || 0),
+              records: normalizeRecordsSummary(message.records),
+            })
+            syncCountsAndNumbers()
+            return Promise.resolve({ ok: true })
+          }
+          case 'anno.composer.opened': {
+            broadcastOthers(surfaceId, { type: 'anno.composer.close' })
+            return Promise.resolve({ ok: true })
+          }
+          case 'anno.content.ready': {
+            // A navigated or reloaded surface starts with a fresh document; drop
+            // any stale counts/records cached from its previous URL immediately.
+            if (recordsBySurface.delete(surfaceId)) syncCountsAndNumbers()
+            return sendRpc(message)
+          }
+          default:
+            return sendRpc(message)
         }
       }
 
-      function mountHostSelfAnnotation() {
+      /** Forward a host SSE event (`anno.event`, `pick.request`, `pick.cancel`) to every surface. */
+      function forwardHostEvent(event) {
+        if (!event || typeof event !== 'object') return
+        let forwarded = null
+        if (event.t === 'anno.event') {
+          forwarded = { type: 'anno.event', event: event.type, record: event.record, seq: event.seq }
+        } else if (event.t === 'pick.request') {
+          forwarded = {
+            type: 'anno.pick.request',
+            pickId: event.pickId,
+            prompt: event.prompt,
+            mode: event.mode,
+            timeoutMs: event.timeoutMs,
+          }
+        } else if (event.t === 'pick.cancel') {
+          forwarded = { type: 'anno.pick.cancel', pickId: event.pickId, reason: event.reason }
+        }
+        if (forwarded) broadcastAll(forwarded)
+      }
+
+      /** Re-read host theme tokens and push to all surfaces if changed. */
+      function syncTheme() {
+        const tokens = readThemeTokens()
+        if (Object.keys(tokens).length === 0) return
+        const serialized = JSON.stringify(tokens)
+        if (serialized === lastThemeJson) return
+        lastThemeJson = serialized
+        for (const surface of [...surfaces.values()]) {
+          pushThemeToSurface(surface, tokens)
+        }
+      }
+
+      function dispose() {
+        for (const surface of [...surfaces.values()]) {
+          if (surface.isHost) void deliver(surface, { type: 'anno.deactivate', source: 'sync' })
+          surface.dispose?.()
+        }
+        surfaces.clear()
+        recordsBySurface.clear()
+      }
+
+      return {
+        registerSurface,
+        unregisterSurface,
+        syncSurfaceState,
+        handleOutbound,
+        forwardHostEvent,
+        syncTheme,
+        dispose,
+        /** Read-only snapshot for unit tests. */
+        getState: () => ({ active, hidden, indexMap: { ...indexMap }, surfaceCount: surfaces.size }),
+      }
+    }
+
+    /**
+     * Mount DSH Desktop's unified annotation layer:
+     * 1. Host self-annotation surface (`dsh-app://app/`).
+     * 2. Persistent `<webview>` guest discovery and RPC bridge.
+     * 3. Shared `createSurfaceCoordinator` synchronizing mode, numbering, composer mutex, theme, and SSE.
+     * @returns {() => void} disposer
+     */
+    function mountDesktopAnnotation() {
+      const coordinator = createSurfaceCoordinator({
+        sendRpc: sendWebviewRpc,
+        readThemeTokens: readHostThemeTokens,
+        readHostHudOffset: readHostHudOffsetTokens,
+      })
+      /** @type {Set<any>} */
+      const attachedWebviews = new Set()
+      /** @type {Map<any, () => void>} */
+      const webviewDisposers = new Map()
+      let disposed = false
+      /** @type {HTMLScriptElement | null} */
+      let selfBundleScript = null
+
+      function mountHostSurface() {
         if (!isDshDesktopHost()) return
         if (window.__DSH_ANNO__?.booted) {
-          hostSurfaceActive = typeof window.__DSH_ANNO_HOST__?.receive === 'function'
+          if (typeof window.__DSH_ANNO_HOST__?.receive === 'function') {
+            coordinator.registerSurface({
+              id: 'host',
+              isHost: true,
+              receive: (message) => window.__DSH_ANNO_HOST__?.receive?.(message),
+            })
+          }
           return
         }
         if (!document.head || typeof document.createElement !== 'function') return
@@ -1088,45 +1243,14 @@ window.__ModuleLoader__.load({
         const hostListeners = new Set()
         window.__DSH_ANNO_BRIDGE__ = {
           surface: 'host',
-          send(message) {
-            if (message && message.type === 'anno.mode.changed') {
-              syncModeAcrossSurfaces('host', message.active === true)
-              return Promise.resolve({ ok: true })
-            }
-            if (message && message.type === 'anno.hidden.changed') {
-              syncHiddenAcrossSurfaces('host', message.hidden === true)
-              return Promise.resolve({ ok: true })
-            }
-            if (message && message.type === 'anno.clear.request') {
-              broadcastClearToGuests(message.kind)
-              return Promise.resolve({ ok: true })
-            }
-            if (message && message.type === 'anno.counts.changed') {
-              surfaceState.set('host', {
-                total: Math.max(0, Number(message.total) || 0),
-                resolved: Math.max(0, Number(message.resolved) || 0),
-                records: normalizeRecordsSummary(message.records),
-              })
-              syncGlobalCountsAndNumbers()
-              return Promise.resolve({ ok: true })
-            }
-            if (message && message.type === 'anno.composer.opened') {
-              closeComposerOnOtherSurfaces('host')
-              return Promise.resolve({ ok: true })
-            }
-            return sendWebviewRpc(message)
-          },
+          send: (message) => coordinator.handleOutbound('host', message),
           onMessage(listener) {
             if (typeof listener === 'function') hostListeners.add(listener)
           },
         }
         window.__DSH_ANNO_HOST__ = {
-          drain() {
-            return []
-          },
-          resolve() {
-            return false
-          },
+          drain: () => [],
+          resolve: () => false,
           receive(message) {
             const ns = window.__DSH_ANNO__
             if (ns && typeof ns.receive === 'function') {
@@ -1147,45 +1271,34 @@ window.__ModuleLoader__.load({
           },
         }
 
-        const existing = document.head.querySelector?.('script[data-dsh-anno="self-bundle"]')
-        if (existing) {
-          hostSurfaceActive = true
+        const registerHost = () => {
+          if (disposed) return
+          coordinator.registerSurface({
+            id: 'host',
+            isHost: true,
+            receive: (message) => window.__DSH_ANNO_HOST__?.receive?.(message),
+          })
+          trace('host-self-injected')
+        }
+
+        if (document.head.querySelector?.('script[data-dsh-anno="self-bundle"]')) {
+          registerHost()
           return
         }
 
         const script = document.createElement('script')
         script.dataset.dshAnno = 'self-bundle'
         script.src = `${window.location.origin}${WEBVIEW_BUNDLE_PATH}`
-        script.onload = () => {
-          if (disposed) return
-          hostSurfaceActive = true
-          const hostTokens = Object.assign({}, readHostThemeTokens(), hostHudOffsetTokens())
-          sendToHostSurface({ type: 'anno.theme', tokens: hostTokens })
-          if (globalHidden) {
-            sendToHostSurface({ type: 'anno.hidden', hidden: true })
-          }
-          if (globalModeActive) {
-            sendToHostSurface({ type: 'anno.activate', mode: 'enter', source: 'sync' })
-          }
-          // Host now owns the single unified HUD bar; suppress duplicate guest HUDs.
-          for (const controller of [...controllers.values()]) {
-            void controller.receive({ type: 'anno.surface', suppressHud: true, indexMap: currentGlobalIndexMap })
-          }
-          syncGlobalCountsAndNumbers(true)
-          trace('host-self-injected')
-        }
-        script.onerror = () => {
-          trace('host-self-failed')
-        }
+        script.onload = registerHost
+        script.onerror = () => trace('host-self-failed')
         selfBundleScript = script
         document.head.appendChild(script)
       }
 
-      mountHostSelfAnnotation()
-
-      function attach(webview) {
-        if (disposed || !isWebviewElement(webview) || controllers.has(webview)) return
+      function attachWebview(webview) {
+        if (disposed || !isWebviewElement(webview) || attachedWebviews.has(webview)) return
         if (typeof webview.executeJavaScript !== 'function') return
+        attachedWebviews.add(webview)
 
         let localDisposed = false
         let draining = false
@@ -1200,27 +1313,7 @@ window.__ModuleLoader__.load({
             for (const item of items) {
               if (disposed || localDisposed) return
               if (!item || typeof item !== 'object') continue
-              let reply
-              if (item.message && item.message.type === 'anno.mode.changed') {
-                syncModeAcrossSurfaces(webview, item.message.active === true)
-                reply = { ok: true }
-              } else if (item.message && item.message.type === 'anno.hidden.changed') {
-                syncHiddenAcrossSurfaces(webview, item.message.hidden === true)
-                reply = { ok: true }
-              } else if (item.message && item.message.type === 'anno.counts.changed') {
-                surfaceState.set(webview, {
-                  total: Math.max(0, Number(item.message.total) || 0),
-                  resolved: Math.max(0, Number(item.message.resolved) || 0),
-                  records: normalizeRecordsSummary(item.message.records),
-                })
-                syncGlobalCountsAndNumbers()
-                reply = { ok: true }
-              } else if (item.message && item.message.type === 'anno.composer.opened') {
-                closeComposerOnOtherSurfaces(webview)
-                reply = { ok: true }
-              } else {
-                reply = await sendWebviewRpc(item.message)
-              }
+              const reply = await coordinator.handleOutbound(webview, item.message)
               if (disposed || localDisposed) return
               await webview.executeJavaScript(
                 `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.resolve(${JSON.stringify(item.id)}, ${JSON.stringify(reply ?? null)})`,
@@ -1230,40 +1323,6 @@ window.__ModuleLoader__.load({
             // Guest may be navigating or not yet dom-ready; next tick retries.
           } finally {
             draining = false
-          }
-        }
-
-        async function inject() {
-          if (disposed || localDisposed) return
-          try {
-            const bundle = await fetchWebviewBundle()
-            if (disposed || localDisposed) return
-            await webview.executeJavaScript(bundle)
-            const tokens = readHostThemeTokens()
-            if (Object.keys(tokens).length > 0) {
-              await webview.executeJavaScript(
-                `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.receive(${JSON.stringify({ type: 'anno.theme', tokens })})`,
-              )
-            }
-            if (hostSurfaceActive) {
-              await webview.executeJavaScript(
-                `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.receive(${JSON.stringify({ type: 'anno.surface', suppressHud: true, indexMap: currentGlobalIndexMap })})`,
-              )
-            }
-            if (globalHidden) {
-              await webview.executeJavaScript(
-                `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.receive(${JSON.stringify({ type: 'anno.hidden', hidden: true })})`,
-              )
-            }
-            if (globalModeActive) {
-              await webview.executeJavaScript(
-                `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.receive(${JSON.stringify({ type: 'anno.activate', mode: 'enter', source: 'sync' })})`,
-              )
-            }
-            await drainOnce()
-            trace('webview-injected')
-          } catch {
-            // Guest not ready yet; dom-ready / did-finish-load will retry.
           }
         }
 
@@ -1279,18 +1338,31 @@ window.__ModuleLoader__.load({
           }
         }
 
-        const onReady = () => {
-          void inject()
+        const surface = { id: webview, isHost: false, receive, dispose: disposeOne }
+
+        async function inject() {
+          if (disposed || localDisposed) return
+          try {
+            const bundle = await fetchWebviewBundle()
+            if (disposed || localDisposed) return
+            await webview.executeJavaScript(bundle)
+            coordinator.syncSurfaceState(surface)
+            await drainOnce()
+            trace('webview-injected')
+          } catch {
+            // Guest not ready yet; dom-ready / did-finish-load will retry.
+          }
         }
-        const onDestroyed = () => {
-          disposeOne()
-        }
+
+        const onReady = () => void inject()
+        const onDestroyed = () => disposeOne()
 
         function disposeOne() {
           if (localDisposed) return
           localDisposed = true
-          controllers.delete(webview)
-          if (surfaceState.delete(webview)) syncGlobalCountsAndNumbers()
+          attachedWebviews.delete(webview)
+          webviewDisposers.delete(webview)
+          coordinator.unregisterSurface(webview)
           if (pollTimer) {
             clearInterval(pollTimer)
             pollTimer = 0
@@ -1304,33 +1376,32 @@ window.__ModuleLoader__.load({
         webview.addEventListener?.('did-finish-load', onReady)
         webview.addEventListener?.('destroyed', onDestroyed)
         pollTimer = setInterval(() => void drainOnce(), WEBVIEW_POLL_MS)
-
-        controllers.set(webview, { inject, receive, dispose: disposeOne })
-        // Attempt an immediate idempotent injection for a <webview> that was
-        // already mounted and loaded before this plugin attached.
+        webviewDisposers.set(webview, disposeOne)
+        coordinator.registerSurface(surface)
         void inject()
       }
 
       function scanRoot(root) {
         if (!root) return
-        if (isWebviewElement(root)) attach(root)
+        if (isWebviewElement(root)) attachWebview(root)
         if (typeof root.querySelectorAll === 'function') {
-          for (const node of root.querySelectorAll('webview')) attach(node)
+          for (const node of root.querySelectorAll('webview')) attachWebview(node)
         }
       }
 
       function pruneDisconnected() {
-        for (const [webview, controller] of [...controllers.entries()]) {
-          if (webview.isConnected === false) controller.dispose()
+        for (const [webview, disposeOne] of [...webviewDisposers.entries()]) {
+          if (webview.isConnected === false) disposeOne()
         }
       }
 
+      mountHostSurface()
       scanRoot(document)
 
       /** @type {MutationObserver | null} */
-      let observer = null
+      let domObserver = null
       if (typeof window.MutationObserver === 'function' && document.documentElement) {
-        observer = new window.MutationObserver((mutations) => {
+        domObserver = new window.MutationObserver((mutations) => {
           let sawRemovals = false
           for (const mutation of mutations) {
             for (const added of mutation.addedNodes || []) scanRoot(added)
@@ -1338,54 +1409,17 @@ window.__ModuleLoader__.load({
           }
           if (sawRemovals) pruneDisconnected()
         })
-        observer.observe(document.documentElement, { childList: true, subtree: true })
+        domObserver.observe(document.documentElement, { childList: true, subtree: true })
       }
 
-      // Forward host-side SSE events into the host self-marker and every embedded <webview>.
-      const stopEvents = listenForEvents((event) => {
-        if (!event || typeof event !== 'object') return
-        let forwarded = null
-        if (event.t === 'anno.event') {
-          forwarded = { type: 'anno.event', event: event.type, record: event.record, seq: event.seq }
-        } else if (event.t === 'pick.request') {
-          forwarded = {
-            type: 'anno.pick.request',
-            pickId: event.pickId,
-            prompt: event.prompt,
-            mode: event.mode,
-            timeoutMs: event.timeoutMs,
-          }
-        } else if (event.t === 'pick.cancel') {
-          forwarded = { type: 'anno.pick.cancel', pickId: event.pickId, reason: event.reason }
-        }
-        if (!forwarded) return
-        sendToHostSurface(forwarded)
-        for (const controller of [...controllers.values()]) {
-          void controller.receive(forwarded)
-        }
-      })
+      const stopEvents = listenForEvents((event) => coordinator.forwardHostEvent(event))
 
-      let lastThemeJson = ''
       let themeSyncTimer = 0
-      function syncThemeToAll() {
-        if (disposed) return
-        const tokens = readHostThemeTokens()
-        if (Object.keys(tokens).length === 0) return
-        const serialized = JSON.stringify(tokens)
-        if (serialized === lastThemeJson) return
-        lastThemeJson = serialized
-        const hostThemeMsg = { type: 'anno.theme', tokens: Object.assign({}, tokens, hostHudOffsetTokens()) }
-        sendToHostSurface(hostThemeMsg)
-        const guestThemeMsg = { type: 'anno.theme', tokens }
-        for (const controller of [...controllers.values()]) {
-          void controller.receive(guestThemeMsg)
-        }
-      }
       function scheduleThemeSync() {
         if (disposed || themeSyncTimer) return
         themeSyncTimer = setTimeout(() => {
           themeSyncTimer = 0
-          syncThemeToAll()
+          if (!disposed) coordinator.syncTheme()
         }, 50)
       }
 
@@ -1393,26 +1427,13 @@ window.__ModuleLoader__.load({
       let themeObserver = null
       if (typeof window.MutationObserver === 'function' && document.documentElement) {
         themeObserver = new window.MutationObserver(() => scheduleThemeSync())
-        themeObserver.observe(document.documentElement, {
-          attributes: true,
-          attributeFilter: ['class', 'style', 'data-theme', 'data-ds-dark-theme'],
-        })
-        if (document.body) {
-          themeObserver.observe(document.body, {
-            attributes: true,
-            attributeFilter: ['class', 'style', 'data-theme', 'data-ds-dark-theme'],
-          })
-        }
-        if (document.head) {
-          themeObserver.observe(document.head, { childList: true, subtree: true })
-        }
+        const attrOpts = { attributes: true, attributeFilter: ['class', 'style', 'data-theme', 'data-ds-dark-theme'] }
+        themeObserver.observe(document.documentElement, attrOpts)
+        if (document.body) themeObserver.observe(document.body, attrOpts)
+        if (document.head) themeObserver.observe(document.head, { childList: true, subtree: true })
       }
 
       return () => {
-        if (hostSurfaceActive) {
-          sendToHostSurface({ type: 'anno.deactivate', source: 'sync' })
-          hostSurfaceActive = false
-        }
         disposed = true
         selfBundleScript?.remove?.()
         selfBundleScript = null
@@ -1421,10 +1442,9 @@ window.__ModuleLoader__.load({
           themeSyncTimer = 0
         }
         themeObserver?.disconnect()
-        observer?.disconnect()
+        domObserver?.disconnect()
         stopEvents()
-        for (const controller of [...controllers.values()]) controller.dispose()
-        controllers.clear()
+        coordinator.dispose()
       }
     }
 
@@ -1436,6 +1456,8 @@ window.__ModuleLoader__.load({
       readHostThemeTokens,
       /** DSH Desktop renderer detector; exported for its unit test. */
       isDshDesktopHost,
+      /** Pure multi-surface desktop coordinator; exported for its unit test. */
+      createSurfaceCoordinator,
       apply(ctx) {
         window.__DSH_ANNO_CONTEXT__ = ctx
         mark('data-dsh-anno-hovercard', HoverCard === undefined ? 'unavailable' : 'primitives')
@@ -1463,7 +1485,7 @@ window.__ModuleLoader__.load({
         // the build allows, so the chip is in the composer the user lands on.
         ctx.effect(() => followCreatedSessions(), 'dsh-marker: created-session follow')
         // Discover and bridge embedded <webview> panels in DSH Desktop.
-        ctx.effect(() => mountWebviewBridge(), 'dsh-marker: webview bridge')
+        ctx.effect(() => mountDesktopAnnotation(), 'dsh-marker: desktop annotation')
         ctx.slots.inject('conversation.user.text.node', function* () {
           yield ctx.slots.register({ name: 'conversation.user.text.node', key: 'anno', priority: 100 }, AnnoReference)
         })

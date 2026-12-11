@@ -331,3 +331,108 @@ test('webview RPC accepts anno.mode.changed gracefully', async () => {
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('client createSurfaceCoordinator unifies numbering, composer mutex, mode sync, navigation reset, and host HUD offset', async () => {
+  const { readFileSync } = await import('node:fs')
+  const vm = await import('node:vm')
+  const clientSource = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+
+  let loaded = null
+  const sandbox = {
+    window: {
+      location: { protocol: 'dsh-app:', origin: 'dsh-app://app' },
+      navigator: { userAgent: 'Electron' },
+      __ModuleLoader__: {
+        load(mod) {
+          loaded = mod.factory(() => ({ createElement: () => ({}) }))
+        },
+      },
+    },
+    document: { documentElement: {}, body: null },
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  }
+  vm.runInNewContext(clientSource, sandbox)
+
+  const rpcCalls = []
+  const coordinator = loaded.createSurfaceCoordinator({
+    sendRpc: async (msg) => {
+      rpcCalls.push(msg)
+      return { ok: true }
+    },
+    readThemeTokens: () => ({ '--chrome-solid': '#18181b' }),
+    readHostHudOffset: () => ({ '--hud-top': '48px', '--pick-top': '94px' }),
+  })
+
+  const hostInbox = []
+  const guest1Inbox = []
+  const guest2Inbox = []
+  coordinator.registerSurface({ id: 'host', isHost: true, receive: (m) => hostInbox.push(m) })
+  coordinator.registerSurface({ id: 'guest-1', isHost: false, receive: (m) => guest1Inbox.push(m) })
+  coordinator.registerSurface({ id: 'guest-2', isHost: false, receive: (m) => guest2Inbox.push(m) })
+
+  // Host receives --hud-top offset; guests receive base theme only + suppressHud: true
+  const hostTheme = hostInbox.find((m) => m.type === 'anno.theme')
+  const guestTheme = guest1Inbox.find((m) => m.type === 'anno.theme')
+  assert.equal(hostTheme.tokens['--hud-top'], '48px')
+  assert.equal(guestTheme.tokens['--hud-top'], undefined)
+  assert.equal(guestTheme.tokens['--chrome-solid'], '#18181b')
+  assert.ok(guest1Inbox.some((m) => m.type === 'anno.surface' && m.suppressHud === true))
+
+  // Global numbering merges host + guest records sorted by createdAt and updates extraCounts
+  hostInbox.length = 0
+  guest1Inbox.length = 0
+  await coordinator.handleOutbound('host', {
+    type: 'anno.counts.changed',
+    total: 2,
+    resolved: 1,
+    records: [
+      { id: 'an-1', createdAt: '2026-12-11T00:00:01Z' },
+      { id: 'an-3', createdAt: '2026-12-11T00:00:03Z' },
+    ],
+  })
+  await coordinator.handleOutbound('guest-1', {
+    type: 'anno.counts.changed',
+    total: 1,
+    resolved: 0,
+    records: [{ id: 'an-2', createdAt: '2026-12-11T00:00:02Z' }],
+  })
+  const plain = (v) => JSON.parse(JSON.stringify(v))
+  assert.deepEqual(plain(coordinator.getState().indexMap), { 'an-1': 1, 'an-2': 2, 'an-3': 3 })
+  const latestHostSurface = [...hostInbox].reverse().find((m) => m.type === 'anno.surface')
+  assert.deepEqual(plain(latestHostSurface.extraCounts), { total: 1, resolved: 0 })
+  assert.deepEqual(plain(latestHostSurface.indexMap), { 'an-1': 1, 'an-2': 2, 'an-3': 3 })
+  assert.ok(guest1Inbox.some((m) => m.type === 'anno.surface' && m.indexMap?.['an-2'] === 2))
+
+  // Composer mutex: opening composer on guest-1 closes host and guest-2, not guest-1
+  hostInbox.length = 0
+  guest1Inbox.length = 0
+  guest2Inbox.length = 0
+  await coordinator.handleOutbound('guest-1', { type: 'anno.composer.opened' })
+  assert.ok(hostInbox.some((m) => m.type === 'anno.composer.close'))
+  assert.ok(guest2Inbox.some((m) => m.type === 'anno.composer.close'))
+  assert.equal(guest1Inbox.length, 0)
+
+  // Mode sync & clear fan-out
+  await coordinator.handleOutbound('host', { type: 'anno.mode.changed', active: true })
+  assert.equal(coordinator.getState().active, true)
+  assert.ok(guest1Inbox.some((m) => m.type === 'anno.activate' && m.source === 'sync'))
+
+  await coordinator.handleOutbound('host', { type: 'anno.clear.request', kind: 'all' })
+  assert.ok(guest1Inbox.some((m) => m.type === 'anno.clear' && m.kind === 'all'))
+  assert.ok(guest2Inbox.some((m) => m.type === 'anno.clear' && m.kind === 'all'))
+
+  // Navigation reset: anno.content.ready on guest-1 drops stale guest-1 counts/records immediately
+  hostInbox.length = 0
+  await coordinator.handleOutbound('guest-1', { type: 'anno.content.ready', url: 'https://new.example.com/' })
+  assert.deepEqual(plain(coordinator.getState().indexMap), { 'an-1': 1, 'an-3': 2 })
+  const resetHostSurface = [...hostInbox].reverse().find((m) => m.type === 'anno.surface')
+  assert.deepEqual(plain(resetHostSurface.extraCounts), { total: 0, resolved: 0 })
+  assert.equal(rpcCalls.length, 1)
+  assert.equal(rpcCalls[0].type, 'anno.content.ready')
+
+  coordinator.dispose()
+})
