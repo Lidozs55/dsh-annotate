@@ -55,17 +55,33 @@ function createFakeDomContext() {
       return this.shadowRoot
     }
     append(...nodes) {
-      for (const node of nodes) this.children.push(node)
+      for (const node of nodes) {
+        if (node && typeof node === 'object') node.parentNode = this
+        this.children.push(node)
+      }
     }
     appendChild(node) {
+      if (node && typeof node === 'object') node.parentNode = this
       this.children.push(node)
       return node
     }
     insertBefore(node) {
+      if (node && typeof node === 'object') node.parentNode = this
       this.children.push(node)
       return node
     }
-    remove() {}
+    removeChild(node) {
+      const idx = this.children.indexOf(node)
+      if (idx >= 0) this.children.splice(idx, 1)
+      if (node && typeof node === 'object') node.parentNode = null
+      return node
+    }
+    remove() {
+      if (this.parentNode && typeof this.parentNode.removeChild === 'function') {
+        this.parentNode.removeChild(this)
+      }
+    }
+    focus() {}
     setAttribute(k, v) {
       this.attributes.set(k, String(v))
     }
@@ -802,4 +818,129 @@ test('anno.surface suppressHud hides duplicate guest HUD while still reporting c
   assert.ok(countMsg)
   assert.equal(countMsg.message.total, 1)
   assert.equal(countMsg.message.resolved, 0)
+})
+
+test('anno.surface indexMap unifies global badge numbers and counts.changed reports record summaries', async () => {
+  const ctx = createFakeDomContext()
+  const bundle = await buildContentBundle()
+  vm.runInContext(bundle, ctx)
+  const ready = vm.runInContext(buildDrainExpression(), ctx)
+  vm.runInContext(
+    buildResolveExpression(ready[0].id, { ok: true, records: [], status: { connection: 'connected' } }),
+    ctx,
+  )
+  await new Promise((r) => setTimeout(r, 0))
+
+  await vm.runInContext(
+    buildReceiveExpression({
+      type: 'anno.event',
+      event: 'created',
+      record: {
+        id: 'an-guest-global-2',
+        url: 'https://example.com/app',
+        title: 'Test Page',
+        state: 'open',
+        createdAt: '2026-12-11T00:00:05Z',
+        anchor: { kind: 'region', pageRect: { x: 20, y: 30, w: 80, h: 40 } },
+        comment: 'second globally',
+      },
+    }),
+    ctx,
+  )
+
+  const out = vm.runInContext(buildDrainExpression(), ctx)
+  const countMsg = out.find((item) => item.message.type === 'anno.counts.changed')
+  assert.ok(countMsg)
+  assert.deepEqual(JSON.parse(JSON.stringify(countMsg.message.records)), [
+    { id: 'an-guest-global-2', createdAt: '2026-12-11T00:00:05Z' },
+  ])
+
+  const host = ctx.document.documentElement.children.find((el) => el.id === 'dsh-anno-root')
+  const firstBadge = () => {
+    let found = null
+    const walk = (node) => {
+      if (found) return
+      if (node.className === 'badge') {
+        found = node
+        return
+      }
+      for (const child of node.children || []) walk(child)
+    }
+    walk(host.shadowRoot)
+    return found
+  }
+  assert.equal(firstBadge().textContent, '1')
+
+  // Coordinator assigns global number 3 to this record
+  await vm.runInContext(
+    buildReceiveExpression({
+      type: 'anno.surface',
+      indexMap: { 'an-host-1': 1, 'an-host-2': 2, 'an-guest-global-2': 3 },
+    }),
+    ctx,
+  )
+  assert.equal(firstBadge().textContent, '3')
+})
+
+test('anno.composer.close closes an open composer and locked outline without leaving annotation mode', async () => {
+  const ctx = createFakeDomContext()
+  const windowListeners = new Map()
+  ctx.addEventListener = (type, fn) => {
+    if (!windowListeners.has(type)) windowListeners.set(type, [])
+    windowListeners.get(type).push(fn)
+  }
+  const button = ctx.document.createElement('button')
+  button.id = 'cta-btn'
+  button.textContent = '提交'
+  button.ownerDocument = ctx.document
+  ctx.document.body.ownerDocument = ctx.document
+  button.parentElement = ctx.document.body
+  button.parentNode = ctx.document.body
+  button.attributes.set('id', 'cta-btn')
+  button.getAttribute = (k) => (k === 'id' ? 'cta-btn' : null)
+  button.closest = () => null
+  button.matches = () => false
+  ctx.document.body.appendChild(button)
+  ctx.document.elementsFromPoint = () => [button, ctx.document.body]
+  ctx.document.querySelectorAll = (sel) => (sel === '#cta-btn' ? [button] : [])
+  ctx.getComputedStyle = () => ({ display: 'inline-block', visibility: 'visible', opacity: '1' })
+
+  const bundle = await buildContentBundle()
+  vm.runInContext(bundle, ctx)
+  const ready = vm.runInContext(buildDrainExpression(), ctx)
+  vm.runInContext(
+    buildResolveExpression(ready[0].id, { ok: true, records: [], status: { connection: 'connected' } }),
+    ctx,
+  )
+
+  await vm.runInContext(buildReceiveExpression({ type: 'anno.activate', mode: 'enter', source: 'sync' }), ctx)
+
+  // Click button to open composer
+  for (const fn of windowListeners.get('pointerdown') || []) {
+    fn({ button: 0, clientX: 20, clientY: 10, target: button, preventDefault() {}, stopPropagation() {} })
+  }
+  for (const fn of windowListeners.get('pointerup') || []) {
+    fn({ button: 0, clientX: 20, clientY: 10, target: button, preventDefault() {}, stopPropagation() {} })
+  }
+
+  const afterOpen = vm.runInContext(buildDrainExpression(), ctx)
+  assert.ok(afterOpen.some((item) => item.message.type === 'anno.composer.opened'))
+
+  const host = ctx.document.documentElement.children.find((el) => el.id === 'dsh-anno-root')
+  const composer = host.shadowRoot.children.find((el) => el.className === 'composer')
+  const hud = host.shadowRoot.children.find((el) => el.className === 'hud')
+  assert.equal(composer.hasAttribute('f-hidden'), false)
+
+  // Remote surface opened its own composer -> this surface closes its composer while staying active
+  await vm.runInContext(buildReceiveExpression({ type: 'anno.composer.close' }), ctx)
+  assert.equal(composer.hasAttribute('f-hidden'), true)
+  assert.equal(hud.hasAttribute('f-hidden'), false)
+})
+
+test('HUD stylesheet disables Electron window-drag hijacking and supports --hud-top offset', async () => {
+  const bundle = await buildContentBundle()
+  assert.ok(bundle.includes('--hud-top: 12px;'))
+  assert.ok(bundle.includes('top: var(--hud-top);'))
+  assert.ok(bundle.includes('-webkit-app-region: no-drag;'))
+  assert.ok(bundle.includes('app-region: no-drag;'))
 })

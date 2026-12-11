@@ -935,23 +935,99 @@ window.__ModuleLoader__.load({
     function mountWebviewBridge() {
       /** @type {Map<any, { inject: () => Promise<void>, receive: (msg: any) => Promise<void>, dispose: () => void }>} */
       const controllers = new Map()
-      /** @type {Map<any, { total: number, resolved: number }>} */
-      const guestCounts = new Map()
+      /** @type {Map<'host' | any, { total: number, resolved: number, records: Array<{ id: string, createdAt: string }> }>} */
+      const surfaceState = new Map()
       let disposed = false
       let globalModeActive = false
       let globalHidden = false
       let hostSurfaceActive = false
+      let lastGlobalIndexJson = ''
+      /** @type {Record<string, number>} */
+      let currentGlobalIndexMap = {}
       /** @type {HTMLScriptElement | null} */
       let selfBundleScript = null
 
-      function pushGuestCountsToHost() {
-        let total = 0
-        let resolved = 0
-        for (const entry of guestCounts.values()) {
-          total += entry.total
-          resolved += entry.resolved
+      /** Compute HUD vertical offset below Electron's draggable titlebar on DSH Desktop host. */
+      function hostHudOffsetTokens() {
+        let hudTop = 44
+        try {
+          if (typeof document.elementsFromPoint === 'function' && typeof window.getComputedStyle === 'function') {
+            const midX = Math.max(120, Math.floor((Number(window.innerWidth) || 800) / 2))
+            for (const el of document.elementsFromPoint(midX, 8) || []) {
+              if (!el || el.nodeType !== 1) continue
+              const cs = window.getComputedStyle(el)
+              const region = cs.getPropertyValue('-webkit-app-region') || cs.getPropertyValue('app-region') || ''
+              if (String(region).trim() === 'drag') {
+                const rect = el.getBoundingClientRect?.()
+                if (rect && rect.bottom >= 24 && rect.bottom <= 72) {
+                  hudTop = Math.round(rect.bottom) + 8
+                }
+                break
+              }
+            }
+          }
+        } catch {
+          // Fall back to default Electron titlebar clearance.
         }
-        sendToHostSurface({ type: 'anno.surface', extraCounts: { total, resolved } })
+        return { '--hud-top': `${hudTop}px`, '--pick-top': `${hudTop + 46}px` }
+      }
+
+      function normalizeRecordsSummary(list) {
+        if (!Array.isArray(list)) return []
+        const out = []
+        for (const item of list) {
+          if (!item || typeof item.id !== 'string' || item.id === '') continue
+          out.push({ id: item.id, createdAt: String(item.createdAt || '') })
+        }
+        return out
+      }
+
+      function syncGlobalCountsAndNumbers(forceBroadcast = false) {
+        let extraTotal = 0
+        let extraResolved = 0
+        /** @type {Map<string, { id: string, createdAt: string }>} */
+        const merged = new Map()
+        for (const [key, entry] of surfaceState.entries()) {
+          if (key !== 'host') {
+            extraTotal += entry.total
+            extraResolved += entry.resolved
+          }
+          for (const rec of entry.records) {
+            if (!merged.has(rec.id)) merged.set(rec.id, rec)
+          }
+        }
+        const ordered = [...merged.values()].sort((left, right) => {
+          const a = Date.parse(left.createdAt) || 0
+          const b = Date.parse(right.createdAt) || 0
+          if (a !== b) return a - b
+          return left.id < right.id ? -1 : 1
+        })
+        /** @type {Record<string, number>} */
+        const indexMap = {}
+        for (let i = 0; i < ordered.length; i += 1) indexMap[ordered[i].id] = i + 1
+        currentGlobalIndexMap = indexMap
+        const indexJson = JSON.stringify(indexMap)
+        const indexChanged = forceBroadcast || indexJson !== lastGlobalIndexJson
+        lastGlobalIndexJson = indexJson
+        sendToHostSurface({
+          type: 'anno.surface',
+          extraCounts: { total: extraTotal, resolved: extraResolved },
+          indexMap,
+        })
+        if (indexChanged) {
+          for (const controller of [...controllers.values()]) {
+            void controller.receive({ type: 'anno.surface', indexMap })
+          }
+        }
+      }
+
+      /** @param {'host' | any} origin */
+      function closeComposerOnOtherSurfaces(origin) {
+        const message = { type: 'anno.composer.close' }
+        if (origin !== 'host') sendToHostSurface(message)
+        for (const [wv, controller] of [...controllers.entries()]) {
+          if (wv !== origin) void controller.receive(message)
+        }
       }
 
       /** @param {'host' | any} origin @param {boolean} hidden */
@@ -1025,6 +1101,19 @@ window.__ModuleLoader__.load({
               broadcastClearToGuests(message.kind)
               return Promise.resolve({ ok: true })
             }
+            if (message && message.type === 'anno.counts.changed') {
+              surfaceState.set('host', {
+                total: Math.max(0, Number(message.total) || 0),
+                resolved: Math.max(0, Number(message.resolved) || 0),
+                records: normalizeRecordsSummary(message.records),
+              })
+              syncGlobalCountsAndNumbers()
+              return Promise.resolve({ ok: true })
+            }
+            if (message && message.type === 'anno.composer.opened') {
+              closeComposerOnOtherSurfaces('host')
+              return Promise.resolve({ ok: true })
+            }
             return sendWebviewRpc(message)
           },
           onMessage(listener) {
@@ -1070,10 +1159,8 @@ window.__ModuleLoader__.load({
         script.onload = () => {
           if (disposed) return
           hostSurfaceActive = true
-          const tokens = readHostThemeTokens()
-          if (Object.keys(tokens).length > 0) {
-            sendToHostSurface({ type: 'anno.theme', tokens })
-          }
+          const hostTokens = Object.assign({}, readHostThemeTokens(), hostHudOffsetTokens())
+          sendToHostSurface({ type: 'anno.theme', tokens: hostTokens })
           if (globalHidden) {
             sendToHostSurface({ type: 'anno.hidden', hidden: true })
           }
@@ -1082,9 +1169,9 @@ window.__ModuleLoader__.load({
           }
           // Host now owns the single unified HUD bar; suppress duplicate guest HUDs.
           for (const controller of [...controllers.values()]) {
-            void controller.receive({ type: 'anno.surface', suppressHud: true })
+            void controller.receive({ type: 'anno.surface', suppressHud: true, indexMap: currentGlobalIndexMap })
           }
-          pushGuestCountsToHost()
+          syncGlobalCountsAndNumbers(true)
           trace('host-self-injected')
         }
         script.onerror = () => {
@@ -1121,11 +1208,15 @@ window.__ModuleLoader__.load({
                 syncHiddenAcrossSurfaces(webview, item.message.hidden === true)
                 reply = { ok: true }
               } else if (item.message && item.message.type === 'anno.counts.changed') {
-                guestCounts.set(webview, {
+                surfaceState.set(webview, {
                   total: Math.max(0, Number(item.message.total) || 0),
                   resolved: Math.max(0, Number(item.message.resolved) || 0),
+                  records: normalizeRecordsSummary(item.message.records),
                 })
-                pushGuestCountsToHost()
+                syncGlobalCountsAndNumbers()
+                reply = { ok: true }
+              } else if (item.message && item.message.type === 'anno.composer.opened') {
+                closeComposerOnOtherSurfaces(webview)
                 reply = { ok: true }
               } else {
                 reply = await sendWebviewRpc(item.message)
@@ -1156,7 +1247,7 @@ window.__ModuleLoader__.load({
             }
             if (hostSurfaceActive) {
               await webview.executeJavaScript(
-                `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.receive(${JSON.stringify({ type: 'anno.surface', suppressHud: true })})`,
+                `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.receive(${JSON.stringify({ type: 'anno.surface', suppressHud: true, indexMap: currentGlobalIndexMap })})`,
               )
             }
             if (globalHidden) {
@@ -1199,7 +1290,7 @@ window.__ModuleLoader__.load({
           if (localDisposed) return
           localDisposed = true
           controllers.delete(webview)
-          if (guestCounts.delete(webview)) pushGuestCountsToHost()
+          if (surfaceState.delete(webview)) syncGlobalCountsAndNumbers()
           if (pollTimer) {
             clearInterval(pollTimer)
             pollTimer = 0
@@ -1283,10 +1374,11 @@ window.__ModuleLoader__.load({
         const serialized = JSON.stringify(tokens)
         if (serialized === lastThemeJson) return
         lastThemeJson = serialized
-        const themeMsg = { type: 'anno.theme', tokens }
-        sendToHostSurface(themeMsg)
+        const hostThemeMsg = { type: 'anno.theme', tokens: Object.assign({}, tokens, hostHudOffsetTokens()) }
+        sendToHostSurface(hostThemeMsg)
+        const guestThemeMsg = { type: 'anno.theme', tokens }
         for (const controller of [...controllers.values()]) {
-          void controller.receive(themeMsg)
+          void controller.receive(guestThemeMsg)
         }
       }
       function scheduleThemeSync() {
