@@ -54,10 +54,8 @@
     prefs: 'anno.prefs',
   }
 
-  /** Embedded DSH Desktop <webview> / host-only messages (not part of the WebExtension contract). */
+  /** Embedded DSH Desktop <webview> / host-only messages (mirrors EMBEDDED_WEBVIEW_MESSAGES). */
   const EMBEDDED_MSG = {
-    inspectAt: 'anno.inspectAt',
-    quickSendElement: 'anno.quickSendElement',
     theme: 'anno.theme',
     deactivate: 'anno.deactivate',
     modeChanged: 'anno.mode.changed',
@@ -181,8 +179,8 @@
     return bridge && typeof bridge === 'object' ? bridge : null
   }
 
-  /** True only when injected into an embedded <webview> without a WebExtension runtime. */
-  function isEmbeddedWebview() {
+  /** True when running under the DSH Desktop host/<webview> bridge without a WebExtension runtime. */
+  function hasDesktopBridge() {
     return !(api && api.runtime && typeof api.runtime.sendMessage === 'function') && hostBridge() !== null
   }
 
@@ -375,7 +373,7 @@
   }
 
   function emitSurfaceCounts(force) {
-    if (!isEmbeddedWebview()) return
+    if (!hasDesktopBridge()) return
     const summary = surfaceRecordsSummary()
     const syncSig = `${state.counts.total}:${state.counts.resolved}:${summary.map((r) => `${r.id}@${r.createdAt}`).join(',')}`
     if (!force && syncSig === state.recordsSyncSignature) return
@@ -750,7 +748,7 @@
     const records =
       target === 'resolved' ? orderedRecords().filter((record) => record.state === 'resolved') : orderedRecords()
     const extraCount = target === 'resolved' ? state.extraCounts.resolved : state.extraCounts.total
-    const shouldForward = !remote && isEmbeddedWebview() && !state.suppressHud && extraCount > 0
+    const shouldForward = !remote && hasDesktopBridge() && !state.suppressHud && extraCount > 0
     if (shouldForward) {
       void send(EMBEDDED_MSG.clearRequest, { kind: target })
     }
@@ -813,7 +811,7 @@
       // The marks already on the page move from the text itself to the overlay:
       // the page may not carry our nodes while a capture is reading it.
       refreshRecords({ mode: 'all' })
-      if (isEmbeddedWebview() && state.activeSource !== 'sync') {
+      if (hasDesktopBridge() && state.activeSource !== 'sync') {
         void send(EMBEDDED_MSG.modeChanged, { active: true, source: state.activeSource })
       }
     } else {
@@ -856,7 +854,7 @@
       void send(MSG.background.pickResult, { pickId: pick.pickId, ok: false, reason: 'cancelled' })
     }
     refreshRecords({ mode: 'stale' })
-    if (isEmbeddedWebview() && reason !== 'sync') {
+    if (hasDesktopBridge() && reason !== 'sync') {
       void send(EMBEDDED_MSG.modeChanged, { active: false, source: String(reason || '') })
     }
   }
@@ -1022,7 +1020,7 @@
       summary: summaryOf(anchorState.anchor),
       rect: ns.geom.roundRect(rect),
     })
-    if (isEmbeddedWebview()) {
+    if (hasDesktopBridge()) {
       void send(EMBEDDED_MSG.composerOpened, {})
     }
     void loadTargets()
@@ -1866,7 +1864,7 @@
       leaveMode('contextmenu')
       return
     }
-    if (!isEmbeddedWebview()) return
+    if (!hasDesktopBridge()) return
     if (event.altKey === true && !event.ctrlKey && !event.metaKey) {
       openEmbeddedContextMenu(event)
     }
@@ -1879,7 +1877,7 @@
    * selected text so native Copy/Paste and app menus are never hijacked.
    */
   function onContextMenuBubble(event) {
-    if (!ui || state.active || !isEmbeddedWebview()) return
+    if (!ui || state.active || !hasDesktopBridge()) return
     if (event.defaultPrevented) return
     if (ns.text.isOurs(event.target) || isWebviewTarget(event.target)) return
     if (isEditableTarget(event.target) || isRightClickOnSelection(event)) return
@@ -2073,7 +2071,7 @@
     }
     if (persist) {
       persistPrefs()
-      if (isEmbeddedWebview()) {
+      if (hasDesktopBridge()) {
         void send(EMBEDDED_MSG.hiddenChanged, { hidden: value })
       }
     }
@@ -2316,15 +2314,6 @@
     if (type === MSG.content.captureRestore) {
       restoreOwnLayer()
       return Promise.resolve({ ok: true })
-    }
-    if (type === EMBEDDED_MSG.inspectAt) {
-      const hit = captureElementAt(Number(flat.x) || 0, Number(flat.y) || 0)
-      return Promise.resolve(
-        hit ? { ok: true, description: hit.description, anchor: hit.captured.anchor } : { ok: false },
-      )
-    }
-    if (type === EMBEDDED_MSG.quickSendElement) {
-      return quickSendElementAt(Number(flat.x) || 0, Number(flat.y) || 0)
     }
     if (type === EMBEDDED_MSG.deactivate) {
       leaveMode(flat.source === 'sync' ? 'sync' : 'host')
