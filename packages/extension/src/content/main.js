@@ -56,8 +56,6 @@
 
   /** Embedded <webview>-only messages (not part of the WebExtension contract). */
   const EMBEDDED_MSG = {
-    devtools: 'anno.devtools',
-    inspect: 'anno.inspect',
     inspectAt: 'anno.inspectAt',
     quickSendElement: 'anno.quickSendElement',
     theme: 'anno.theme',
@@ -1696,18 +1694,6 @@
         },
       })
     }
-    items.push(
-      { separator: true },
-      {
-        id: 'inspect',
-        label: t('ctxInspect'),
-        onSelect: () => {
-          void send(EMBEDDED_MSG.inspect, { x: Math.round(x), y: Math.round(y) }).then((reply) => {
-            if (!normalizeReply(reply).ok && ui) ui.toast(t('devtoolsUnavailable'))
-          })
-        },
-      },
-    )
     ui.openContextMenu({ x, y, items })
   }
 
@@ -1747,14 +1733,6 @@
     }
     if (event.key === 'Tab') {
       handleHierarchyKey(event)
-      return
-    }
-    if (isEmbeddedWebview() && event.key === 'F12') {
-      event.preventDefault()
-      event.stopPropagation()
-      void send(EMBEDDED_MSG.devtools, {}).then((reply) => {
-        if (!normalizeReply(reply).ok && ui) ui.toast(t('devtoolsUnavailable'))
-      })
       return
     }
     if (event.key !== 'Escape') return

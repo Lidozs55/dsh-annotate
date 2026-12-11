@@ -899,60 +899,6 @@ window.__ModuleLoader__.load({
       return tokens
     }
 
-    /** @param {any} webview */
-    function toggleWebviewDevTools(webview) {
-      if (!webview || typeof webview.openDevTools !== 'function') {
-        return { ok: false, error: 'devtools-unavailable' }
-      }
-      try {
-        if (typeof webview.isDevToolsOpened === 'function' && webview.isDevToolsOpened()) {
-          if (typeof webview.closeDevTools === 'function') {
-            webview.closeDevTools()
-            return { ok: true, opened: false }
-          }
-        }
-        webview.openDevTools()
-        return { ok: true, opened: true }
-      } catch {
-        return { ok: false, error: 'devtools-unavailable' }
-      }
-    }
-
-    /** @param {any} webview @param {number} x @param {number} y */
-    function inspectWebviewElement(webview, x, y) {
-      if (!webview) return { ok: false, error: 'devtools-unavailable' }
-      try {
-        const cx = Math.round(Number(x) || 0)
-        const cy = Math.round(Number(y) || 0)
-        const alreadyOpen = typeof webview.isDevToolsOpened === 'function' && webview.isDevToolsOpened()
-        if (!alreadyOpen && typeof webview.openDevTools === 'function') {
-          webview.openDevTools()
-        }
-        if (typeof webview.inspectElement === 'function') {
-          if (alreadyOpen) {
-            webview.inspectElement(cx, cy)
-          } else {
-            // Electron <webview>.inspectElement() silently does nothing when DevTools is
-            // closed; open DevTools first and jump to (cx, cy) once attached.
-            setTimeout(() => {
-              try {
-                webview.inspectElement(cx, cy)
-              } catch {
-                // Ignore if the webview navigated or was destroyed.
-              }
-            }, 150)
-          }
-          return { ok: true }
-        }
-        if (typeof webview.openDevTools === 'function') {
-          return { ok: true }
-        }
-        return { ok: false, error: 'devtools-unavailable' }
-      } catch {
-        return { ok: false, error: 'devtools-unavailable' }
-      }
-    }
-
     /** @param {any} node */
     function isWebviewElement(node) {
       return (
@@ -966,8 +912,8 @@ window.__ModuleLoader__.load({
     /**
      * Discover and persistently manage every embedded `<webview>` in the DSH
      * Desktop renderer, injecting the content-script bundle idempotently,
-     * polling its `__DSH_ANNO_HOST__` outbox, forwarding host SSE events back
-     * into the guest, and handling F12 / Inspect DevTools triggers.
+     * polling its `__DSH_ANNO_HOST__` outbox, and forwarding host SSE events
+     * back into the guest.
      * @returns {() => void} disposer
      */
     function mountWebviewBridge() {
@@ -992,14 +938,7 @@ window.__ModuleLoader__.load({
             for (const item of items) {
               if (disposed || localDisposed) return
               if (!item || typeof item !== 'object') continue
-              let reply
-              if (item.message?.type === 'anno.devtools') {
-                reply = toggleWebviewDevTools(webview)
-              } else if (item.message?.type === 'anno.inspect') {
-                reply = inspectWebviewElement(webview, item.message.x, item.message.y)
-              } else {
-                reply = await sendWebviewRpc(item.message)
-              }
+              const reply = await sendWebviewRpc(item.message)
               if (disposed || localDisposed) return
               await webview.executeJavaScript(
                 `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.resolve(${JSON.stringify(item.id)}, ${JSON.stringify(reply ?? null)})`,
@@ -1127,21 +1066,6 @@ window.__ModuleLoader__.load({
         }
       })
 
-      /** Resolve the <webview> owning current host focus (webview itself or its panel). */
-      function focusedWebview() {
-        const active = document.activeElement
-        if (active && controllers.has(active)) return active
-        if (!active) return null
-        for (const webview of controllers.keys()) {
-          const panel = webview.closest?.(
-            '[data-sidebar-panel], [class*="sidebar"], [class*="browser"], section, aside',
-          )
-          if (panel && panel.contains(active)) return webview
-          if (webview.parentElement && webview.parentElement.contains(active)) return webview
-        }
-        return null
-      }
-
       let lastThemeJson = ''
       let themeSyncTimer = 0
       function syncThemeToAll() {
@@ -1182,16 +1106,6 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const onKeyDown = (event) => {
-        if (!event || event.repeat || event.key !== 'F12') return
-        const target = focusedWebview()
-        if (!target) return
-        event.preventDefault()
-        event.stopPropagation()
-        toggleWebviewDevTools(target)
-      }
-      window.addEventListener('keydown', onKeyDown, true)
-
       return () => {
         disposed = true
         if (themeSyncTimer) {
@@ -1201,7 +1115,6 @@ window.__ModuleLoader__.load({
         themeObserver?.disconnect()
         observer?.disconnect()
         stopEvents()
-        window.removeEventListener('keydown', onKeyDown, true)
         for (const controller of [...controllers.values()]) controller.dispose()
         controllers.clear()
       }

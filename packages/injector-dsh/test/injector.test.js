@@ -14,10 +14,8 @@ import {
   createHostBridge,
   createWebviewController,
   discoverHost,
-  inspectWebviewElement,
   readBridgeToken,
   readEndpointRecord,
-  toggleWebviewDevTools,
 } from '../index.js'
 
 const VALID_TOKEN = 'a'.repeat(64)
@@ -424,7 +422,7 @@ test('createHostBridge rejects pending requests immediately on uncorrelated erro
   }
 })
 
-test('embedded webview right-click shows dual entries, quick-sends element, and forwards inspect/F12', async () => {
+test('embedded webview right-click shows dual entries and quick-sends element', async () => {
   const ctx = createFakeDomContext()
   const windowListeners = new Map()
   ctx.addEventListener = (type, fn) => {
@@ -483,9 +481,9 @@ test('embedded webview right-click shows dual entries, quick-sends element, and 
   assert.ok(menu)
   assert.equal(menu.hasAttribute('f-hidden'), false)
   const labels = menu.children.filter((el) => el.className === 'ctx-menu-item').map((el) => el.textContent)
+  assert.equal(labels.length, 2)
   assert.equal(labels[0], '进入标注模式')
   assert.match(labels[1], /^发送元素 <button> 保存设置$/)
-  assert.equal(labels[2], '检查元素')
 
   // Clicking "发送元素 ..." submits a standard element record directly
   const sendBtn = menu.children.find((el) => el.dataset?.action === 'send-element')
@@ -505,67 +503,6 @@ test('embedded webview right-click shows dual entries, quick-sends element, and 
     }),
     ctx,
   )
-
-  // Pressing F12 sends anno.devtools through the bridge
-  let f12Prevented = false
-  for (const fn of windowListeners.get('keydown') || []) {
-    fn({
-      key: 'F12',
-      repeat: false,
-      target: button,
-      preventDefault() {
-        f12Prevented = true
-      },
-      stopPropagation() {},
-    })
-  }
-  assert.equal(f12Prevented, true)
-  const afterF12 = vm.runInContext(buildDrainExpression(), ctx)
-  assert.equal(afterF12.length, 1)
-  assert.equal(afterF12[0].message.type, 'anno.devtools')
-  vm.runInContext(buildResolveExpression(afterF12[0].id, { ok: true, opened: true }), ctx)
-  await new Promise((r) => setTimeout(r, 20))
-})
-
-test('createWebviewController handles F12 DevTools toggle, inspectElement, and packaged degradation', async () => {
-  let opened = false
-  const calls = []
-  const fakeWebview = {
-    async executeJavaScript(code) {
-      if (code.includes('.drain()')) return calls.shift() || []
-      return true
-    },
-    isDevToolsOpened: () => opened,
-    openDevTools() {
-      opened = true
-    },
-    closeDevTools() {
-      opened = false
-    },
-    inspectElement(x, y) {
-      calls.push({ inspected: [x, y] })
-    },
-  }
-
-  assert.deepEqual(toggleWebviewDevTools(fakeWebview), { ok: true, opened: true })
-  assert.equal(opened, true)
-  assert.deepEqual(toggleWebviewDevTools(fakeWebview), { ok: true, opened: false })
-  assert.equal(opened, false)
-
-  assert.deepEqual(inspectWebviewElement(fakeWebview, 12.6, 34.2), { ok: true })
-  assert.deepEqual(calls.pop(), { inspected: [13, 34] })
-
-  // Packaged build where openDevTools throws or is missing degrades cleanly
-  const disabledWebview = {
-    openDevTools() {
-      throw new Error('DevTools disabled')
-    },
-    inspectElement() {
-      throw new Error('DevTools disabled')
-    },
-  }
-  assert.deepEqual(toggleWebviewDevTools(disabledWebview), { ok: false, error: 'devtools-unavailable' })
-  assert.deepEqual(inspectWebviewElement(disabledWebview, 10, 10), { ok: false, error: 'devtools-unavailable' })
 })
 
 test('HUD stylesheet aligns with DSH neutral charcoal theme instead of cold slate', async () => {
