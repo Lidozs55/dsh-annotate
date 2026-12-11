@@ -922,12 +922,29 @@ window.__ModuleLoader__.load({
     function inspectWebviewElement(webview, x, y) {
       if (!webview) return { ok: false, error: 'devtools-unavailable' }
       try {
+        const cx = Math.round(Number(x) || 0)
+        const cy = Math.round(Number(y) || 0)
+        const alreadyOpen = typeof webview.isDevToolsOpened === 'function' && webview.isDevToolsOpened()
+        if (!alreadyOpen && typeof webview.openDevTools === 'function') {
+          webview.openDevTools()
+        }
         if (typeof webview.inspectElement === 'function') {
-          webview.inspectElement(Math.round(Number(x) || 0), Math.round(Number(y) || 0))
+          if (alreadyOpen) {
+            webview.inspectElement(cx, cy)
+          } else {
+            // Electron <webview>.inspectElement() silently does nothing when DevTools is
+            // closed; open DevTools first and jump to (cx, cy) once attached.
+            setTimeout(() => {
+              try {
+                webview.inspectElement(cx, cy)
+              } catch {
+                // Ignore if the webview navigated or was destroyed.
+              }
+            }, 150)
+          }
           return { ok: true }
         }
         if (typeof webview.openDevTools === 'function') {
-          webview.openDevTools()
           return { ok: true }
         }
         return { ok: false, error: 'devtools-unavailable' }
