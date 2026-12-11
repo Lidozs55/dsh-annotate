@@ -89,8 +89,12 @@ export const STORAGE_KEYS = {
   address: 'anno.address',
 }
 
-/** Embedded DSH Desktop <webview> bridge-only messages (not used by WebExtensions). */
+/** Embedded DSH Desktop <webview> / host bridge-only messages (not used by WebExtensions). */
 export const EMBEDDED_WEBVIEW_MESSAGES = {
   /** Sync DSH host theme CSS custom properties into the embedded HUD. */
   theme: 'anno.theme',
+  /** Exit annotation mode on a synced surface without re-broadcasting. */
+  deactivate: 'anno.deactivate',
+  /** Notify the DSH Desktop coordinator that a surface entered or left annotation mode. */
+  modeChanged: 'anno.mode.changed',
 }
