@@ -44,6 +44,9 @@ window.__ModuleLoader__.load({
     const QUEUE_ACK_PATH = '/ext/anno/queue/ack'
     const FOCUS_PATH = '/ext/anno/focus'
     const ITEM_PATH = '/ext/anno/item'
+    const WEBVIEW_BUNDLE_PATH = '/ext/anno/webview/bundle.js'
+    const WEBVIEW_RPC_PATH = '/ext/anno/webview/rpc'
+    const WEBVIEW_POLL_MS = 120
 
     /**
      * The reference chip's own declarations, copied from the product's
@@ -758,6 +761,290 @@ window.__ModuleLoader__.load({
       })
     }
 
+    // ── embedded <webview> bridge (DSH Desktop sidebar browser) ──────────────
+
+    const WEBVIEW_DRAIN_EXPR = 'globalThis.__DSH_ANNO_HOST__ ? globalThis.__DSH_ANNO_HOST__.drain() : []'
+    /** @type {Promise<string> | null} */
+    let cachedWebviewBundlePromise = null
+
+    function fetchWebviewBundle() {
+      if (cachedWebviewBundlePromise === null) {
+        cachedWebviewBundlePromise = fetch(`${window.location.origin}${WEBVIEW_BUNDLE_PATH}`, {
+          credentials: 'same-origin',
+          cache: 'no-store',
+        })
+          .then(async (response) => {
+            if (!response.ok) throw new Error(`HTTP ${response.status}`)
+            return response.text()
+          })
+          .catch((error) => {
+            cachedWebviewBundlePromise = null
+            throw error
+          })
+      }
+      return cachedWebviewBundlePromise
+    }
+
+    /** @param {any} message */
+    async function sendWebviewRpc(message) {
+      try {
+        const response = await fetch(`${window.location.origin}${WEBVIEW_RPC_PATH}`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(message),
+        })
+        const data = await response.json().catch(() => null)
+        if (!response.ok) {
+          return { ok: false, error: (data && (data.error || data.message)) || `HTTP ${response.status}` }
+        }
+        return data && typeof data === 'object' ? data : { ok: true }
+      } catch (error) {
+        return { ok: false, error: String(error && error.message ? error.message : error) }
+      }
+    }
+
+    /** @param {any} webview */
+    function toggleWebviewDevTools(webview) {
+      if (!webview || typeof webview.openDevTools !== 'function') {
+        return { ok: false, error: 'devtools-unavailable' }
+      }
+      try {
+        if (typeof webview.isDevToolsOpened === 'function' && webview.isDevToolsOpened()) {
+          if (typeof webview.closeDevTools === 'function') {
+            webview.closeDevTools()
+            return { ok: true, opened: false }
+          }
+        }
+        webview.openDevTools()
+        return { ok: true, opened: true }
+      } catch {
+        return { ok: false, error: 'devtools-unavailable' }
+      }
+    }
+
+    /** @param {any} webview @param {number} x @param {number} y */
+    function inspectWebviewElement(webview, x, y) {
+      if (!webview) return { ok: false, error: 'devtools-unavailable' }
+      try {
+        if (typeof webview.inspectElement === 'function') {
+          webview.inspectElement(Math.round(Number(x) || 0), Math.round(Number(y) || 0))
+          return { ok: true }
+        }
+        if (typeof webview.openDevTools === 'function') {
+          webview.openDevTools()
+          return { ok: true }
+        }
+        return { ok: false, error: 'devtools-unavailable' }
+      } catch {
+        return { ok: false, error: 'devtools-unavailable' }
+      }
+    }
+
+    /** @param {any} node */
+    function isWebviewElement(node) {
+      return (
+        node !== null &&
+        typeof node === 'object' &&
+        node.nodeType === 1 &&
+        String(node.tagName || '').toUpperCase() === 'WEBVIEW'
+      )
+    }
+
+    /**
+     * Discover and persistently manage every embedded `<webview>` in the DSH
+     * Desktop renderer, injecting the content-script bundle idempotently,
+     * polling its `__DSH_ANNO_HOST__` outbox, forwarding host SSE events back
+     * into the guest, and handling F12 / Inspect DevTools triggers.
+     * @returns {() => void} disposer
+     */
+    function mountWebviewBridge() {
+      /** @type {Map<any, { inject: () => Promise<void>, receive: (msg: any) => Promise<void>, dispose: () => void }>} */
+      const controllers = new Map()
+      let disposed = false
+
+      function attach(webview) {
+        if (disposed || !isWebviewElement(webview) || controllers.has(webview)) return
+        if (typeof webview.executeJavaScript !== 'function') return
+
+        let localDisposed = false
+        let draining = false
+        let pollTimer = 0
+
+        async function drainOnce() {
+          if (disposed || localDisposed || draining) return
+          draining = true
+          try {
+            const items = await webview.executeJavaScript(WEBVIEW_DRAIN_EXPR)
+            if (!Array.isArray(items) || items.length === 0) return
+            for (const item of items) {
+              if (disposed || localDisposed) return
+              if (!item || typeof item !== 'object') continue
+              let reply
+              if (item.message?.type === 'anno.devtools') {
+                reply = toggleWebviewDevTools(webview)
+              } else if (item.message?.type === 'anno.inspect') {
+                reply = inspectWebviewElement(webview, item.message.x, item.message.y)
+              } else {
+                reply = await sendWebviewRpc(item.message)
+              }
+              if (disposed || localDisposed) return
+              await webview.executeJavaScript(
+                `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.resolve(${JSON.stringify(item.id)}, ${JSON.stringify(reply ?? null)})`,
+              )
+            }
+          } catch {
+            // Guest may be navigating or not yet dom-ready; next tick retries.
+          } finally {
+            draining = false
+          }
+        }
+
+        async function inject() {
+          if (disposed || localDisposed) return
+          try {
+            const bundle = await fetchWebviewBundle()
+            if (disposed || localDisposed) return
+            await webview.executeJavaScript(bundle)
+            await drainOnce()
+            trace('webview-injected')
+          } catch {
+            // Guest not ready yet; dom-ready / did-finish-load will retry.
+          }
+        }
+
+        async function receive(message) {
+          if (disposed || localDisposed) return
+          try {
+            await webview.executeJavaScript(
+              `globalThis.__DSH_ANNO_HOST__ && globalThis.__DSH_ANNO_HOST__.receive(${JSON.stringify(message)})`,
+            )
+            await drainOnce()
+          } catch {
+            // Guest may be mid-navigation.
+          }
+        }
+
+        const onReady = () => {
+          void inject()
+        }
+        const onDestroyed = () => {
+          disposeOne()
+        }
+
+        function disposeOne() {
+          if (localDisposed) return
+          localDisposed = true
+          controllers.delete(webview)
+          if (pollTimer) {
+            clearInterval(pollTimer)
+            pollTimer = 0
+          }
+          webview.removeEventListener?.('dom-ready', onReady)
+          webview.removeEventListener?.('did-finish-load', onReady)
+          webview.removeEventListener?.('destroyed', onDestroyed)
+        }
+
+        webview.addEventListener?.('dom-ready', onReady)
+        webview.addEventListener?.('did-finish-load', onReady)
+        webview.addEventListener?.('destroyed', onDestroyed)
+        pollTimer = setInterval(() => void drainOnce(), WEBVIEW_POLL_MS)
+
+        controllers.set(webview, { inject, receive, dispose: disposeOne })
+        // Attempt an immediate idempotent injection for a <webview> that was
+        // already mounted and loaded before this plugin attached.
+        void inject()
+      }
+
+      function scanRoot(root) {
+        if (!root) return
+        if (isWebviewElement(root)) attach(root)
+        if (typeof root.querySelectorAll === 'function') {
+          for (const node of root.querySelectorAll('webview')) attach(node)
+        }
+      }
+
+      function pruneDisconnected() {
+        for (const [webview, controller] of [...controllers.entries()]) {
+          if (webview.isConnected === false) controller.dispose()
+        }
+      }
+
+      scanRoot(document)
+
+      /** @type {MutationObserver | null} */
+      let observer = null
+      if (typeof window.MutationObserver === 'function' && document.documentElement) {
+        observer = new window.MutationObserver((mutations) => {
+          let sawRemovals = false
+          for (const mutation of mutations) {
+            for (const added of mutation.addedNodes || []) scanRoot(added)
+            if (mutation.removedNodes && mutation.removedNodes.length > 0) sawRemovals = true
+          }
+          if (sawRemovals) pruneDisconnected()
+        })
+        observer.observe(document.documentElement, { childList: true, subtree: true })
+      }
+
+      // Forward host-side SSE events into every attached embedded <webview>.
+      const stopEvents = listenForEvents((event) => {
+        if (!event || typeof event !== 'object') return
+        let forwarded = null
+        if (event.t === 'anno.event') {
+          forwarded = { type: 'anno.event', event: event.type, record: event.record, seq: event.seq }
+        } else if (event.t === 'pick.request') {
+          forwarded = {
+            type: 'anno.pick.request',
+            pickId: event.pickId,
+            prompt: event.prompt,
+            mode: event.mode,
+            timeoutMs: event.timeoutMs,
+          }
+        } else if (event.t === 'pick.cancel') {
+          forwarded = { type: 'anno.pick.cancel', pickId: event.pickId, reason: event.reason }
+        }
+        if (!forwarded) return
+        for (const controller of [...controllers.values()]) {
+          void controller.receive(forwarded)
+        }
+      })
+
+      /** Resolve the <webview> owning current host focus (webview itself or its panel). */
+      function focusedWebview() {
+        const active = document.activeElement
+        if (active && controllers.has(active)) return active
+        if (!active) return null
+        for (const webview of controllers.keys()) {
+          const panel = webview.closest?.(
+            '[data-sidebar-panel], [class*="sidebar"], [class*="browser"], section, aside',
+          )
+          if (panel && panel.contains(active)) return webview
+          if (webview.parentElement && webview.parentElement.contains(active)) return webview
+        }
+        return null
+      }
+
+      const onKeyDown = (event) => {
+        if (!event || event.repeat || event.key !== 'F12') return
+        const target = focusedWebview()
+        if (!target) return
+        event.preventDefault()
+        event.stopPropagation()
+        toggleWebviewDevTools(target)
+      }
+      window.addEventListener('keydown', onKeyDown, true)
+
+      return () => {
+        disposed = true
+        observer?.disconnect()
+        stopEvents()
+        window.removeEventListener('keydown', onKeyDown, true)
+        for (const controller of [...controllers.values()]) controller.dispose()
+        controllers.clear()
+      }
+    }
+
     return {
       inject: ['slots', 'uiConversation'],
       /** The draft composition this plugin owns; exported for its unit test. */
@@ -788,6 +1075,8 @@ window.__ModuleLoader__.load({
         // "A session was created for something you marked" — switch to it when
         // the build allows, so the chip is in the composer the user lands on.
         ctx.effect(() => followCreatedSessions(), 'dsh-marker: created-session follow')
+        // Discover and bridge embedded <webview> panels in DSH Desktop.
+        ctx.effect(() => mountWebviewBridge(), 'dsh-marker: webview bridge')
         ctx.slots.inject('conversation.user.text.node', function* () {
           yield ctx.slots.register({ name: 'conversation.user.text.node', key: 'anno', priority: 100 }, AnnoReference)
         })
