@@ -67,6 +67,8 @@
     countsChanged: 'anno.counts.changed',
     clear: 'anno.clear',
     clearRequest: 'anno.clear.request',
+    composerOpened: 'anno.composer.opened',
+    composerClose: 'anno.composer.close',
   }
 
   const api = global.browser || global.chrome || null
@@ -126,6 +128,10 @@
     suppressHud: false,
     /** Record counts aggregated from embedded `<webview>` guests for the unified host HUD. */
     extraCounts: { total: 0, resolved: 0 },
+    /** Optional global 1-based badge numbering map (`id -> index`) synced across DSH Desktop surfaces. */
+    indexMap: null,
+    /** Signature of `(id, createdAt)` tuples last reported to the desktop coordinator. */
+    recordsSyncSignature: '0:0:',
     /** Leave annotation mode on a page right-click (pref, default on). */
     exitOnRightClick: true,
     consoleErrors: [],
@@ -361,16 +367,35 @@
     }
   }
 
+  function surfaceRecordsSummary() {
+    return orderedRecords().map((record) => ({
+      id: record.id,
+      createdAt: String(record.createdAt || ''),
+    }))
+  }
+
+  function emitSurfaceCounts(force) {
+    if (!isEmbeddedWebview()) return
+    const summary = surfaceRecordsSummary()
+    const syncSig = `${state.counts.total}:${state.counts.resolved}:${summary.map((r) => `${r.id}@${r.createdAt}`).join(',')}`
+    if (!force && syncSig === state.recordsSyncSignature) return
+    state.recordsSyncSignature = syncSig
+    void send(EMBEDDED_MSG.countsChanged, {
+      total: state.counts.total,
+      resolved: state.counts.resolved,
+      records: summary,
+    })
+  }
+
   function updateCounts() {
     const counts = recordCounts()
     const signature = `${counts.total}:${counts.resolved}`
-    if (signature === state.countsSignature) return
-    state.countsSignature = signature
-    state.counts = counts
-    syncHud()
-    if (isEmbeddedWebview() && state.suppressHud) {
-      void send(EMBEDDED_MSG.countsChanged, { total: counts.total, resolved: counts.resolved })
+    if (signature !== state.countsSignature) {
+      state.countsSignature = signature
+      state.counts = counts
+      syncHud()
     }
+    emitSurfaceCounts(false)
   }
 
   function withObserverPaused(fn) {
@@ -463,9 +488,10 @@
       const record = ordered[index]
       const placement = state.placements.get(record.id)
       if (!placement) continue
+      const mapped = state.indexMap && Number.isFinite(state.indexMap[record.id]) ? state.indexMap[record.id] : 0
       items.push({
         id: record.id,
-        index: index + 1,
+        index: mapped > 0 ? mapped : index + 1,
         pageRect: placement.pageRect,
         state: record.state || 'open',
         comment: record.comment || '',
@@ -996,6 +1022,9 @@
       summary: summaryOf(anchorState.anchor),
       rect: ns.geom.roundRect(rect),
     })
+    if (isEmbeddedWebview()) {
+      void send(EMBEDDED_MSG.composerOpened, {})
+    }
     void loadTargets()
   }
 
@@ -2313,8 +2342,8 @@
         const changed = state.suppressHud !== flat.suppressHud
         state.suppressHud = flat.suppressHud
         syncHud()
-        if (changed && state.suppressHud && isEmbeddedWebview()) {
-          void send(EMBEDDED_MSG.countsChanged, { total: state.counts.total, resolved: state.counts.resolved })
+        if (changed && state.suppressHud) {
+          emitSurfaceCounts(true)
         }
       }
       if (flat.extraCounts && typeof flat.extraCounts === 'object') {
@@ -2324,6 +2353,22 @@
         }
         syncHud()
       }
+      if (flat.indexMap && typeof flat.indexMap === 'object') {
+        state.indexMap = flat.indexMap
+        if (ui && !state.hidden) ui.setBadges(badgeItems())
+      }
+      return Promise.resolve({ ok: true })
+    }
+    if (type === EMBEDDED_MSG.composerClose) {
+      if (ui) {
+        if (ui.isComposerOpen()) ui.closeComposer()
+        if (typeof ui.closeContextMenu === 'function') ui.closeContextMenu()
+        ui.clearLocked()
+        ui.setHover(null)
+        ui.setCursor(null)
+      }
+      resetHoverChain()
+      clearAnchor()
       return Promise.resolve({ ok: true })
     }
     if (type === EMBEDDED_MSG.hidden) {
