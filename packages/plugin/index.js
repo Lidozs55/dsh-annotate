@@ -29,6 +29,7 @@ import { createMentionQueue, registerQueueRoutes } from './src/queue.js'
 import { createSessionCatalog, registerSessionsRoute } from './src/sessions.js'
 import { createPageGate } from './src/pagegate.js'
 import { createTools } from './src/tools.js'
+import { registerWebviewRoutes } from './src/webview.js'
 import { LOCATE_HOST, describeAnchor, formatAnnoMention } from './src/protocol.js'
 
 export const name = 'dsh-marker'
@@ -95,6 +96,12 @@ export async function apply(ctx, config = {}) {
     token,
     instanceId,
     logger,
+    onBroadcast: (frame) => {
+      if (frame?.t === 'anno.event' || frame?.t === 'pick.request' || frame?.t === 'pick.cancel') {
+        events.publish(frame)
+      }
+    },
+    hasExternalClients: () => events.stats().clients > 0,
     onCreated: async (record) => {
       const routed = record.routing?.sessionId
       // An annotation with no target still has one the user would have picked:
@@ -211,6 +218,19 @@ export async function apply(ctx, config = {}) {
           },
         }),
       'dsh-marker: /ext/anno/item and /ext/anno/image',
+    )
+    webCtx.effect(
+      () =>
+        registerWebviewRoutes(webCtx.webServer, {
+          bridge,
+          catalog,
+          provisioner,
+          dirBrowser,
+          focus,
+          gate: pageGate,
+          logger,
+        }),
+      'dsh-marker: /ext/anno/webview bridge',
     )
     logger.info?.(`annotations: listening on ${webCtx.webServer.getOrigin?.() ?? 'the host webserver'}`)
 
