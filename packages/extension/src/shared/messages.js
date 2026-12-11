@@ -97,4 +97,16 @@ export const EMBEDDED_WEBVIEW_MESSAGES = {
   deactivate: 'anno.deactivate',
   /** Notify the DSH Desktop coordinator that a surface entered or left annotation mode. */
   modeChanged: 'anno.mode.changed',
+  /** Configure embedded surface chrome (e.g. suppress duplicate HUD in guest, or aggregate counts on host). */
+  surface: 'anno.surface',
+  /** Sync hidden-layer state onto another surface without re-broadcasting. */
+  hidden: 'anno.hidden',
+  /** Notify the coordinator that the user toggled hidden-layer state. */
+  hiddenChanged: 'anno.hidden.changed',
+  /** Report a guest surface's record counts so the single host HUD shows the global total. */
+  countsChanged: 'anno.counts.changed',
+  /** Ask a guest surface to run a bulk clear triggered from the unified host HUD. */
+  clear: 'anno.clear',
+  /** Notify the coordinator that the unified host HUD triggered a bulk clear. */
+  clearRequest: 'anno.clear.request',
 }

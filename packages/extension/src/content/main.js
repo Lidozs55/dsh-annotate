@@ -61,6 +61,12 @@
     theme: 'anno.theme',
     deactivate: 'anno.deactivate',
     modeChanged: 'anno.mode.changed',
+    surface: 'anno.surface',
+    hidden: 'anno.hidden',
+    hiddenChanged: 'anno.hidden.changed',
+    countsChanged: 'anno.counts.changed',
+    clear: 'anno.clear',
+    clearRequest: 'anno.clear.request',
   }
 
   const api = global.browser || global.chrome || null
@@ -116,6 +122,10 @@
     exitAfterSend: false,
     /** Host-synced CSS custom properties for embedded `<webview>` theming. */
     themeTokens: null,
+    /** When true, the host window owns the single global HUD bar so this guest hides its own HUD pill. */
+    suppressHud: false,
+    /** Record counts aggregated from embedded `<webview>` guests for the unified host HUD. */
+    extraCounts: { total: 0, resolved: 0 },
     /** Leave annotation mode on a page right-click (pref, default on). */
     exitOnRightClick: true,
     consoleErrors: [],
@@ -344,6 +354,13 @@
    * refresh runs on a 250 ms re-anchor tick, so the counts are compared before
    * anything touches the DOM.
    */
+  function effectiveCounts() {
+    return {
+      total: state.counts.total + state.extraCounts.total,
+      resolved: state.counts.resolved + state.extraCounts.resolved,
+    }
+  }
+
   function updateCounts() {
     const counts = recordCounts()
     const signature = `${counts.total}:${counts.resolved}`
@@ -351,6 +368,9 @@
     state.countsSignature = signature
     state.counts = counts
     syncHud()
+    if (isEmbeddedWebview() && state.suppressHud) {
+      void send(EMBEDDED_MSG.countsChanged, { total: counts.total, resolved: counts.resolved })
+    }
   }
 
   function withObserverPaused(fn) {
@@ -696,14 +716,22 @@
     return Promise.all(lanes).then(() => ({ total, failed: failures.length, error: failures[0] || '' }))
   }
 
-  /** @param {'all'|'resolved'} kind */
-  function handleClear(kind) {
+  /** @param {'all'|'resolved'} kind @param {{ remote?: boolean }} [options] */
+  function handleClear(kind, options) {
     if (!ui || state.clearing) return
+    const remote = options !== undefined && options !== null && options.remote === true
     const target = kind === 'resolved' ? 'resolved' : 'all'
     const records =
       target === 'resolved' ? orderedRecords().filter((record) => record.state === 'resolved') : orderedRecords()
+    const extraCount = target === 'resolved' ? state.extraCounts.resolved : state.extraCounts.total
+    const shouldForward = !remote && isEmbeddedWebview() && !state.suppressHud && extraCount > 0
+    if (shouldForward) {
+      void send(EMBEDDED_MSG.clearRequest, { kind: target })
+    }
     if (records.length === 0) {
-      ui.toast(target === 'resolved' ? t('clearNothingResolved') : t('clearNothing'))
+      if (!remote && !shouldForward) {
+        ui.toast(target === 'resolved' ? t('clearNothingResolved') : t('clearNothing'))
+      }
       return
     }
     state.clearing = true
@@ -727,7 +755,12 @@
 
   function syncHud() {
     if (!ui) return
-    ui.setHud({ visible: state.active, mode: activeMode(), connected: state.connected, counts: state.counts })
+    ui.setHud({
+      visible: state.active && !state.suppressHud,
+      mode: activeMode(),
+      connected: state.connected,
+      counts: effectiveCounts(),
+    })
   }
 
   function enterMode(source, options) {
@@ -744,7 +777,7 @@
     state.activeSource = source || 'user'
     if (!state.active) {
       state.active = true
-      ui.setHud({ visible: true, mode: activeMode(), connected: state.connected })
+      syncHud()
       // A selection made before activation goes straight to the composer. It is
       // read *before* the repaint below: leaving annotation mode is what makes
       // the page carry our `<mark>` elements, and re-resolving here unwraps them
@@ -2009,7 +2042,12 @@
     } else {
       refreshRecords({ mode: 'all' })
     }
-    if (persist) persistPrefs()
+    if (persist) {
+      persistPrefs()
+      if (isEmbeddedWebview()) {
+        void send(EMBEDDED_MSG.hiddenChanged, { hidden: value })
+      }
+    }
   }
 
   function loadPrefs() {
@@ -2136,6 +2174,9 @@
       removeRecord(record.id)
       return
     }
+    // Ignore broadcasts belonging to other documents (e.g. host vs embedded <webview>).
+    const href = currentHref()
+    if (record.url && href !== '' && !P.sameDocument(record, href)) return
     upsertRecord(record)
     if (
       kind === 'updated' &&
@@ -2265,6 +2306,32 @@
         state.themeTokens = flat.tokens
         if (ui && typeof ui.setTheme === 'function') ui.setTheme(flat.tokens)
       }
+      return Promise.resolve({ ok: true })
+    }
+    if (type === EMBEDDED_MSG.surface) {
+      if (typeof flat.suppressHud === 'boolean') {
+        const changed = state.suppressHud !== flat.suppressHud
+        state.suppressHud = flat.suppressHud
+        syncHud()
+        if (changed && state.suppressHud && isEmbeddedWebview()) {
+          void send(EMBEDDED_MSG.countsChanged, { total: state.counts.total, resolved: state.counts.resolved })
+        }
+      }
+      if (flat.extraCounts && typeof flat.extraCounts === 'object') {
+        state.extraCounts = {
+          total: Math.max(0, Number(flat.extraCounts.total) || 0),
+          resolved: Math.max(0, Number(flat.extraCounts.resolved) || 0),
+        }
+        syncHud()
+      }
+      return Promise.resolve({ ok: true })
+    }
+    if (type === EMBEDDED_MSG.hidden) {
+      applyHidden(flat.hidden === true, false)
+      return Promise.resolve({ ok: true })
+    }
+    if (type === EMBEDDED_MSG.clear) {
+      handleClear(flat.kind === 'resolved' ? 'resolved' : 'all', { remote: true })
       return Promise.resolve({ ok: true })
     }
     return undefined
